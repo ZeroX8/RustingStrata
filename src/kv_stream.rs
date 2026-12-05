@@ -91,6 +91,9 @@ impl KvStream {
     /// Total pages of the context.
     pub fn n_pages(&self) -> usize { self.n_pages }
 
+    /// The pool slot a resident page sits in, -1 when not resident.
+    pub fn slot_of(&self, page: usize) -> i32 { self.page_slot[page] }
+
     /// Pool row of a cell whose page is resident, else -1.
     pub fn row(&self, cell: usize) -> i64 {
         let page = self.page_of(cell);

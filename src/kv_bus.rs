@@ -8,6 +8,7 @@
 //! unit-testable without a GPU.
 
 use crate::kv_stream::KvStream;
+use std::collections::VecDeque;
 
 /// The ring-bus state of one paged KV cache: ring assignment for the current ubatch and the per-layer flag protocol.
 pub struct KvBus {
@@ -79,6 +80,24 @@ impl KvBus {
     /// The ring index a page streams at in the current ubatch, -1 if it does not stream.
     pub fn ring_of(&self, page: usize) -> i32 { self.page_ring[page] }
 
+    /// The page table the paged kernels read: one I32 per page in `[0, n_kv)`. A resident page's entry is its pool
+    /// slot (>= 0); a streamed page's is `-1 - ring_index` (< 0), matching the fork's "slots of resident pages,
+    /// -1 - ring index of streamed ones". A page that is neither (not attended and not resident) gets `i32::MIN`.
+    pub fn page_table(&self, pool: &KvStream, n_kv: usize) -> Vec<i32> {
+        let n_pages = (n_kv + pool.page_size - 1) / pool.page_size;
+        let mut out: Vec<i32> = Vec::with_capacity(n_pages);
+        for p in 0..n_pages {
+            if pool.is_resident(p) {
+                out.push(pool.slot_of(p));
+            } else if self.page_ring[p] >= 0 {
+                out.push(-1 - self.page_ring[p]);
+            } else {
+                out.push(i32::MIN);
+            }
+        }
+        out
+    }
+
     /// Pages each ring slot holds.
     pub fn n_ring(&self) -> usize { self.n_ring }
 
@@ -104,6 +123,85 @@ impl KvBus {
 /// the same copies"); otherwise the prefetched data is copied over again.
 pub fn prefetch_matches(a: &[(usize, usize)], b: &[(usize, usize)]) -> bool {
     a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x == y)
+}
+
+/// A queued per-ubatch copy job: the `(page, ring)` pairs to stream for one ubatch. The actual per-layer host/device
+/// addressing is `KvPool`'s; this is the scheduling unit the copier thread pops and executes.
+#[derive(Clone)]
+pub struct Job {
+    /// Monotonic tag of the ubatch that queued it.
+    pub tag: u32,
+    /// The `(page, ring)` pairs to stream into the ring slot.
+    pub copies: Vec<(usize, usize)>,
+    /// A decode ubatch (up to `DECODE_MAX_TOKENS`): the copier prefetches the next one's first layers after it.
+    pub small: bool,
+}
+
+/// The prefetched copies of the next ubatch's first layers (one per ring slot), kept valid only while the next
+/// ubatch streams exactly the same copies.
+#[derive(Clone)]
+struct Prefetch {
+    /// The ubatch this prefetch was copied for.
+    ubatch: u64,
+    /// The `(page, ring)` copies prefetched.
+    copies: Vec<(usize, usize)>,
+}
+
+/// The copier/publisher scheduling state: the job queue and the prefetch slot. Mirrors the fork's `llama_kv_stream`
+/// job queue + `copier_main`/`publisher_main` coordination. The actual side-stream execution (`KvPool::stream_in` on
+/// a Backend) and the spawned threads land with the GPU work; this is the testable scheduling state machine.
+pub struct KvCopier {
+    /// Queued jobs, in order, for the copier thread to pop and execute.
+    jobs: VecDeque<Job>,
+    /// The prefetched copies of the next ubatch's first layers, if any.
+    prefetch: Option<Prefetch>,
+    /// Monotonic job tag counter.
+    next_tag: u32,
+}
+
+impl KvCopier {
+    /// New empty copier state.
+    pub fn new() -> Self { Self { jobs: VecDeque::new(), prefetch: None, next_tag: 0 } }
+
+    /// Queue a job for `copies` (the ubatch's streamed `(page, ring)` pairs). Returns its tag. `small` marks a
+    /// decode ubatch (the copier prefetches the next one's first layers after it).
+    pub fn queue(&mut self, copies: Vec<(usize, usize)>, small: bool) -> u32 {
+        let tag = self.next_tag;
+        self.next_tag += 1;
+        self.jobs.push_back(Job { tag, copies, small });
+        tag
+    }
+
+    /// Pop the next job for the copier thread to execute, if any.
+    pub fn next_job(&mut self) -> Option<Job> { self.jobs.pop_front() }
+
+    /// How many jobs are queud and not yet popped.
+    pub fn pending(&self) -> usize { self.jobs.len() }
+
+    /// Whether layer `layer`'s ring slot is free to fill (no landed-but-unread data), so the copier may queue this
+    /// layer's copies. (TODO: full correctness needs `set_consumed` to clear `ready`, so a slot is free again after
+    /// the attention reads it; that refinement lands with the threads.)
+    pub fn can_queue_layer(&self, bus: &KvBus, layer: usize) -> bool { !bus.is_ready(layer) }
+
+    /// Record a prefetch of `copies` for ubatch `ubatch` (the next one after a decode job).
+    pub fn set_prefetch(&mut self, ubatch: u64, copies: Vec<(usize, usize)>) {
+        self.prefetch = Some(Prefetch { ubatch, copies });
+    }
+
+    /// Whether the recorded prefetch is still valid for ubatch `ubatch`'s `copies` (it must be the same ubatch
+    /// streaming exactly the same copies); otherwise the prefetched data is copied over again. Consumed or discarded
+    /// either way (a prefetch serves one ubatch).
+    pub fn prefetch_valid_for(&mut self, ubatch: u64, copies: &[(usize, usize)]) -> bool {
+        let valid = match &self.prefetch {
+            Some(p) if p.ubatch == ubatch && prefetch_matches(&p.copies, copies) => true,
+            _ => false,
+        };
+        self.prefetch = None;
+        valid
+    }
+
+    /// Drop any recorded prefetch (the cache was cleared, or the layout moved).
+    pub fn clear_prefetch(&mut self) { self.prefetch = None; }
 }
 
 #[cfg(test)]
@@ -196,5 +294,93 @@ mod tests {
         assert_eq!(bus.ring_of(1), -1);
         assert!(!bus.is_ready(0));
         assert!(!bus.is_consumed(1));
+    }
+
+    #[test]
+    fn page_table_encodes_resident_and_streamed() {
+        // pool: 4 pages, 2 slots. Page 0 -> slot 0, page 1 -> slot 1 (free-slot-first).
+        let mut pool = KvStream::new(PAGE_SIZE, 4, 2, 0, 128);
+        pool.prepare(&[0]);
+        pool.prepare(&[PAGE_SIZE]);
+        let mut bus = KvBus::new(4, 1, 8);
+        // pages 2 and 3 attend but are not resident: they stream, ring indices 0 and 1
+        bus.assign_ring(&[2, 3]).unwrap();
+        let table = bus.page_table(&pool, 4 * PAGE_SIZE);
+        assert_eq!(table.len(), 4);
+        assert_eq!(table[0], 0);   // page 0 resident at slot 0
+        assert_eq!(table[1], 1);   // page 1 resident at slot 1
+        assert_eq!(table[2], -1);  // page 2 streamed at ring 0 => -1 - 0
+        assert_eq!(table[3], -2);  // page 3 streamed at ring 1 => -1 - 1
+    }
+
+    #[test]
+    fn page_table_marks_absent_pages_min() {
+        let pool = KvStream::new(PAGE_SIZE, 4, 2, 0, 128);
+        let bus = KvBus::new(4, 1, 8);
+        // nothing resident, nothing streamed: every page is i32::MIN
+        let table = bus.page_table(&pool, 2 * PAGE_SIZE);
+        assert_eq!(table.len(), 2);
+        assert_eq!(table[0], i32::MIN);
+        assert_eq!(table[1], i32::MIN);
+    }
+
+    #[test]
+    fn copier_queue_and_pop_in_order() {
+        let mut c = KvCopier::new();
+        assert_eq!(c.pending(), 0);
+        let t0 = c.queue(vec![(1usize, 0), (3, 1)], false);
+        let t1 = c.queue(vec![(2usize, 0)], true);
+        assert_eq!(c.pending(), 2);
+        let j0 = c.next_job().unwrap();
+        assert_eq!(j0.tag, t0);
+        assert_eq!(j0.copies.len(), 2);
+        assert!(!j0.small);
+        let j1 = c.next_job().unwrap();
+        assert_eq!(j1.tag, t1);
+        assert!(j1.small);
+        assert_eq!(c.pending(), 0);
+        assert!(c.next_job().is_none());
+    }
+
+    #[test]
+    fn copier_can_queue_layer_when_slot_not_ready() {
+        let mut bus = KvBus::new(4, 2, 8);
+        let c = KvCopier::new();
+        // slot not ready (no unread data): free to fill
+        assert!(c.can_queue_layer(&bus, 0));
+        bus.set_ready(0);
+        // landed-but-unread: not free
+        assert!(!c.can_queue_layer(&bus, 0));
+        assert!(c.can_queue_layer(&bus, 1)); // other layer untouched
+    }
+
+    #[test]
+    fn copier_prefetch_valid_only_for_same_ubatch_and_copies() {
+        let mut c = KvCopier::new();
+        let copies = vec![(1usize, 0), (3, 1)];
+        c.set_prefetch(5, copies.clone());
+        // same ubatch + same copies: valid (and consumed)
+        assert!(c.prefetch_valid_for(5, &copies));
+        // a prefetch serves one ubatch: a second check is invalid
+        assert!(!c.prefetch_valid_for(5, &copies));
+    }
+
+    #[test]
+    fn copier_prefetch_invalid_when_copies_or_ubatch_differ() {
+        let mut c = KvCopier::new();
+        c.set_prefetch(5, vec![(1usize, 0), (3, 1)]);
+        // different copies: invalid
+        assert!(!c.prefetch_valid_for(5, &[(1usize, 0), (4, 1)]));
+        // different ubatch: invalid
+        c.set_prefetch(5, vec![(1usize, 0)]);
+        assert!(!c.prefetch_valid_for(6, &[(1usize, 0)]));
+    }
+
+    #[test]
+    fn copier_clear_prefetch_drops_it() {
+        let mut c = KvCopier::new();
+        c.set_prefetch(5, vec![(1usize, 0)]);
+        c.clear_prefetch();
+        assert!(!c.prefetch_valid_for(5, &[(1usize, 0)]));
     }
 }
