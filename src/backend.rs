@@ -490,6 +490,16 @@ pub trait Backend: Send {
     /// Graph-capturable `ink_attn`: reads `pos` from device `i32` pointer `pos_ptr`, sets `rows = min(pos + 1, ring)` and `at = pos % ring`,
     /// dispatching `max_rows.div_ceil(64)` chunks.
     fn ink_attn_pos(&self, _q: u64, _r: u64, _sink: u64, _gate: u64, _k: u64, _v: u64, _bias: u64, _sc: u64, _out: u64, _max_rows: usize, _ring: usize, _pos_ptr: u64, _nh: usize, _nkv: usize, _hd: usize, _nr: usize, _ext: usize) -> anyhow::Result<()> { anyhow::bail!("{}: Inkling 2 device decode not implemented", self.name()) }
+    /// Paged decode attention over the paged KV pool: one query token per head over `rows` key positions whose K/V rows
+    /// are resolved through `page_table` (`page_table[logical / page_size]`: >= 0 a device-pool slot, `< 0` `-1 - ring`
+    /// a ring-slot page) instead of a contiguous ring. `pool_k`/`pool_v`/`ring_k`/`ring_v` are the layer's pool and ring
+    /// slot bases, `k_row`/`v_row` the mode's bytes per K/V row. Partials land in `sc` as `ink_attn`'s
+    /// (`nh * rows.div_ceil(64) * (hd + 2)` floats) for `ink_attn_merge`. The decode half of the paged KV stream.
+    fn ink_attn_paged(&self, _q: u64, _r: u64, _sink: u64, _pool_k: u64, _pool_v: u64, _ring_k: u64, _ring_v: u64,
+                      _page_table: u64, _bias: u64, _sc: u64, _rows: usize, _pos: usize, _nh: usize, _nkv: usize,
+                      _hd: usize, _nr: usize, _ext: usize, _page_size: usize, _k_row: usize, _v_row: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: paged KV decode attention not implemented", self.name())
+    }
     /// Batched causal Inkling 2 attention over `nt` query tokens starting at position `pos` (`hd` 32/64/128).
     /// When `kc_new != 0`, keys/values for `kp >= pos` read row `kp - pos` of `kc_new`/`vc_new` so SWA history `< pos` in `kc`/`vc` is preserved.
     /// `q`/`gate`/`out`: `[nt][nh][hd]`, `r`: `[nt][nh][nr]`, `sink`: `[nt][nh]`, `bias`: `[ext][nr]`.

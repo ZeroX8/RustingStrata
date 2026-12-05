@@ -4839,6 +4839,78 @@ extern "C" __global__ void ink_attn_q8_hd128(const float* q, const float* r, con
 }
 #endif
 
+// Resolve the cache row of kv head `kh` at logical position `logical` through the paged KV page table: a resident
+// page's row is in the device pool at physical position `slot * page_size + within`, a streamed page's in the layer's
+// ring slot at `(-1 - slot) * page_size + within`. `table[page]` is >= 0 for a pool slot and `-1 - ring` for a
+// streamed ring page (the fork's encoding, see KvBus::page_table); an absent page (i32::MIN) must not be attended, so
+// the host only ever points this at resident or streamed pages. Returns the u16* of the row's start, in the cache
+// mode's row format, for ldkv1_at to read with row 0; `row_bytes` is the mode's bytes per row (q8: hd + hd / 16).
+__device__ __forceinline__ const u16* paged_kv_row(const u16* pool, const u16* ring, const int* table,
+        int logical, int kh, int nkv, int page_size, int row_bytes) {
+    int page = logical / page_size;
+    int within = logical % page_size;
+    int slot = table[page];
+    int phys = (slot >= 0 ? slot : -1 - slot) * page_size + within;
+    const unsigned char* base = (const unsigned char*)(slot >= 0 ? pool : ring);
+    return (const u16*)(base + ((size_t)phys * nkv + kh) * (size_t)row_bytes);
+}
+
+// Paged decode attention: the two-launch attention of `ink_attn`, but its K/V rows are resolved through a page table
+// instead of a contiguous ring. A resident page's rows are in the device pool, a streamed page's in the layer's ring
+// slot, and `page_table[logical / page_size]` says where (>= 0 a pool slot, < 0 `-1 - ring` a ring-slot page). This is
+// the decode kernel of the paged KV stream (a ubatch up to decode_max_tokens): one query token per head, the keys
+// resolved a page at a time, with the online softmax and the partials exactly as `ink_attn`'s, so `ink_attn_merge`
+// combines them unchanged. Logit q.k / sqrt(hd) + r.bias[pos - i] (distance < `ext`) - sink. `sc`:
+// `nh * rows.div_ceil(64) * (hd + 2)` floats (mx, z, weighted V sum per (head, chunk)). Reads K/V mode < 4 (f16/q8);
+// the turbo modes' inverse-rotation path is not in here yet.
+extern "C" __global__ void ink_attn_paged(const float* q, const float* r, const float* sink,
+        const u16* pool_k, const u16* pool_v, const u16* ring_k, const u16* ring_v, const int* page_table,
+        const float* bias, float* sc, int rows, int pos, int nkv, int hd, int nr, int ext,
+        int page_size, int k_row, int v_row) {
+    __shared__ float qs[128], ps[64], acc[128];
+    int h = blockIdx.x, kh = h / (gridDim.x / nkv), t = threadIdx.x, lane = t & 31;
+    int i0 = blockIdx.y * 64, n = i0 < rows ? min(64, rows - i0) : 0;
+    if (t < hd) qs[t] = q[h * hd + t];
+    __syncthreads();
+    float scale = 1.f / sqrtf((float)hd);
+    for (int j = t >> 5; j < n; j += 4) {
+        int i = i0 + j, dist = pos - i;
+        const u16* krow = paged_kv_row(pool_k, ring_k, page_table, i, kh, nkv, page_size, k_row);
+        float d = 0.f;
+        for (int c = lane; c < hd; c += 32) d += qs[c] * ldkv1_at<K_MODE, TQ_KBITS>(krow, 0, c, hd);
+        d *= scale;
+        if (dist >= 0 && dist < ext) for (int c = lane; c < nr; c += 32) d += r[h * nr + c] * bias[dist * nr + c];
+        d = warp_sum(d);
+        if (lane == 0) ps[j] = d - sink[h];
+    }
+    __syncthreads();
+    float mx = -3.0e38f;
+    for (int j = 0; j < n; j++) mx = fmaxf(mx, ps[j]);
+    __syncthreads();
+    if (t < n) ps[t] = expf(ps[t] - mx);
+    __syncthreads();
+    int c = t % hd, parts = 128 / hd;
+    float a = 0.f;
+    for (int j = t / hd; j < n; j += parts) {
+        const u16* vrow = paged_kv_row(pool_v, ring_v, page_table, i0 + j, kh, nkv, page_size, v_row);
+        a += ps[j] * ldkv1_at<V_MODE, TQ_VBITS>(vrow, 0, c, hd);
+    }
+    acc[t] = a;
+    __syncthreads();
+    float* o = sc + ((size_t)h * gridDim.y + blockIdx.y) * (hd + 2);
+    if (t < hd) {
+        float s = 0.f;
+        for (int p = 0; p < parts; p++) s += acc[p * hd + t];
+        o[2 + t] = s;
+    }
+    if (t == 0) {
+        float z = 0.f;
+        for (int j = 0; j < n; j++) z += ps[j];
+        o[0] = mx;
+        o[1] = z;
+    }
+}
+
 #if KV_MODE == 0
 // Decode attention for head_dim 128, one query per head, restructured for bandwidth. A 128-thread block owns 128 key
 // positions and stages their K rows in shared memory with coalesced 16-byte loads; lane i of warp w scores key
