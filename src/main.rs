@@ -220,6 +220,17 @@ struct Engine {
     /// V cache type; overrides the V half of `--kv`. Supported: f16, q8, q4, q2, turbo4, turbo3, turbo2.
     #[arg(long, value_parser = ["f16", "q8", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
     v: Option<String>,
+    /// Page and stream the KV cache between host RAM and VRAM (HIP paged path): a fixed VRAM-resident pool pages in
+    /// from pinned host RAM over the copy engine, so a context far larger than VRAM runs without OOM. Off by default;
+    /// the two `--kv-resident-mib` budgets size the resident pool (0 = auto-size from free VRAM).
+    #[arg(long)]
+    kv_stream: bool,
+    /// VRAM MiB the paged KV pool keeps resident for prefill (used with `--kv-stream`; 0 = auto-size).
+    #[arg(long, default_value_t = 0)]
+    kv_resident_mib: usize,
+    /// VRAM MiB the paged KV pool keeps resident for decode (used with `--kv-stream`; 0 = auto-size).
+    #[arg(long, default_value_t = 0)]
+    kv_resident_mib_decode: usize,
     /// GPU backend: cuda, vulkan or hip [default: cuda if it loads, else vulkan].
     #[arg(long)]
     backend: Option<String>,
@@ -282,6 +293,22 @@ fn set_kv_env_for(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<
     let (k, v) = effective_kv(kv, k, v)?;
     set_kv_env(&k, &v);
     Ok(())
+}
+
+/// Publish the paged-KV streaming config to the backends (read by the HIP paged path in Phase 2). All three are set
+/// only when `--kv-stream` is on; the two MiB budgets size the VRAM-resident pool (0 = auto-size from free VRAM).
+fn set_kv_stream_env(stream: bool, mib: usize, mib_decode: usize) {
+    unsafe {
+        if stream {
+            std::env::set_var("STRATA_KV_STREAM", "1");
+            std::env::set_var("STRATA_KV_RESIDENT_MIB", mib.to_string());
+            std::env::set_var("STRATA_KV_RESIDENT_MIB_DECODE", mib_decode.to_string());
+        } else {
+            std::env::remove_var("STRATA_KV_STREAM");
+            std::env::remove_var("STRATA_KV_RESIDENT_MIB");
+            std::env::remove_var("STRATA_KV_RESIDENT_MIB_DECODE");
+        }
+    }
 }
 
 /// Flags of the other commands that `calibrate` hands to every measurement, so it tunes the run that is used later.
@@ -732,6 +759,7 @@ impl Engine {
         }
         if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
         set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;  // read by Gpu::new and Vk::new
+        set_kv_stream_env(self.kv_stream, self.kv_resident_mib, self.kv_resident_mib_decode);  // read by the HIP paged path (Phase 2)
         let open = || backend::open_all(self.backend.as_deref(), &self.device);
         let bk = match self.gpu.then(open).transpose() {
             Err(e) if self.cpu_fallback => { say!("no GPU backend ({e:#}), running on the CPU"); None }
