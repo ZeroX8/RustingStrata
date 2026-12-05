@@ -166,11 +166,20 @@ impl KvPool {
 
     /// Stream `jobs` (page, ring) pairs of `layer` into its ring slot on the backend's copy queue, beside the
     /// compute stream: K and V rows of each host-store page to the ring-slot page.
+    ///
+    /// The destination is a fresh `Buf::new(dst_off, bytes, ())` view at the ring-slot page's device address, not
+    /// the stored ring buffer: `Backend::htod_side`/`htod_on` read only `dst.addr()` and `dst.len()` (the bounds
+    /// check and the DMA pointer), never `Buf`'s `_owner` or a stream handle, so an address+len view is all the copy
+    /// needs. The ring-slot memory itself stays alive through `KvPool`'s stored `ring_k`/`ring_v` buffers (the ones
+    /// `gpu.alloc` returned, with their real owners); this view is a transient carrier for the call, and the async
+    /// `memcpy_async` captures the raw pointer at queue time. The same pattern inkling2's `Pool::upload_on` uses.
     pub fn stream_in(&self, gpu: &dyn Backend, layer: usize, jobs: &[(usize, usize)]) -> anyhow::Result<()> {
         let plan = self.layout.stream_plan(layer, jobs);
         let host = &self.host;
         gpu.copy_beside(&mut || {
             for op in plan.iter() {
+                // address+len view at the ring-slot page; htod_side reads only .addr()/.len(), and KvPool keeps the
+                // ring memory alive (see the doc above).
                 let dst = Buf::new(op.dst_off, op.bytes, ());
                 gpu.htod_side(&host[op.src_off as usize..op.src_off as usize + op.bytes], &dst, 0)?;
             }
