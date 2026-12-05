@@ -509,6 +509,18 @@ pub trait Backend: Send {
     ) -> anyhow::Result<()> {
         anyhow::bail!("{}: Inkling 2 prefill attention not implemented", self.name())
     }
+    /// Paged causal prefill attention over the paged KV pool: `nt` query tokens at positions `pos .. pos + nt - 1`,
+    /// each attending to keys 0 .. its own position, with the K/V rows resolved through `page_table`
+    /// (`page_table[key / page_size]`: >= 0 a device-pool slot, `< 0` `-1 - ring` a ring-slot page) instead of a
+    /// contiguous cache. `pool_k`/`pool_v`/`ring_k`/`ring_v` are the layer's pool and ring slot bases. The online
+    /// softmax (virtual sink logit 0), rel-pos bias and gate-sigmoid output as `ink_attn_prefill`'s. The prefill half
+    /// of the paged KV stream.
+    fn ink_attn_prefill_paged(&self, _q: u64, _r: u64, _sink: u64, _gate: u64, _pool_k: u64, _pool_v: u64,
+                              _ring_k: u64, _ring_v: u64, _page_table: u64, _bias: u64, _out: u64, _pos: usize,
+                              _nt: usize, _nh: usize, _nkv: usize, _hd: usize, _nr: usize, _ext: usize,
+                              _page_size: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: paged KV prefill attention not implemented", self.name())
+    }
     /// `acc[c] = (cpu ? cpu[c] : 0) + sum over e < ne of wts[e] * d[e * n + c]`.
     fn ink_ffn_sum(&self, acc: u64, d: u64, wts: u64, ne: usize, n: usize, cpu: u64) -> anyhow::Result<()> {
         self.ink_ffn_sum_n(acc, d, wts, ne, n, 1, cpu)

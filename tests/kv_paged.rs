@@ -11,6 +11,9 @@ use rusting_strata::backend::Backend;
 
 #[test]
 fn ink_attn_paged_reads_pool_and_ring_by_page_table() {
+    // Serialize against the other paged test in this file: both force the q8 KV mode through the process env around
+    // Vk::new, and two threads setting and clearing that env at once would leave one of them reading the default mode.
+    let _gpu = common::gpu_lock();
     // Force the q8 compile the paged cache targets; Vk::new reads the mode once at creation, so clean the env up after.
     unsafe { std::env::set_var("STRATA_KV_K", "q8"); std::env::set_var("STRATA_KV_V", "q8"); }
     let vk = match common::vk_new() {
@@ -81,4 +84,84 @@ fn ink_attn_paged_reads_pool_and_ring_by_page_table() {
     let worst = got.iter().zip(want.iter()).map(|(a, b)| (*a - *b).abs()).fold(0.0f32, f32::max);
     assert!(worst < 1e-3,
         "paged partials off by {worst} (mx {mx}, z {z}, wsum {wsum}): got {:?}, want {:?}", &got, &want);
+}
+
+/// The paged prefill kernel's pointer math, same isolation as the decode test: hand-fill the pool slot and the ring
+/// slot with known q8 patterns, hand-build the page table, run a few causal query tokens, and check each output weighs
+/// the pages at the right address. Query token t sits at position t and attends to keys 0 .. t, so the last token
+/// spans both pages (pool slot 0 for keys 0..3, ring page 0 for keys 4..7). The reference is the online softmax over
+/// the keys plus the virtual sink (logit 0, value 0), times the gate-sigmoid (gate 0 -> 1/2).
+#[test]
+fn ink_attn_prefill_paged_reads_pool_and_ring_by_page_table() {
+    // Serialize against the decode test (same env-around-Vk::new race, see there).
+    let _gpu = common::gpu_lock();
+    unsafe { std::env::set_var("STRATA_KV_K", "q8"); std::env::set_var("STRATA_KV_V", "q8"); }
+    let vk = match common::vk_new() {
+        Ok(v) => v,
+        Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
+    };
+    unsafe { std::env::remove_var("STRATA_KV_K"); std::env::remove_var("STRATA_KV_V"); }
+    let g: &dyn Backend = &vk;
+
+    // 2 pages of page_size 4 (page 0 resident at pool slot 0, page 1 streamed at ring page 0), nkv 1, hd 64, nh 1,
+    // and nt query tokens at positions 0 .. nt-1 (pos 0), so the keys span both pages.
+    let (page_size, nkv, hd, nh, pos, nt) = (4usize, 1usize, 64usize, 1usize, 0usize, 8usize);
+    let (nr, ext) = (0usize, 0usize);
+    let k_row = hd + hd / 16;
+
+    // The q8 row of a constant decoded value (as in the decode test): hd i8 bytes of `iv` + hd/32 f16 1.0 scales.
+    let mut row_1: Vec<u8> = vec![1u8; hd];
+    let mut row_2: Vec<u8> = vec![2u8; hd];
+    for _ in 0..hd / 32 {
+        row_1.push(0x00); row_1.push(0x3C);
+        row_2.push(0x00); row_2.push(0x3C);
+    }
+    assert_eq!(row_1.len(), k_row);
+
+    // Pool slot 0 holds page 0's page_size positions (decodes to 1.0); ring page 0 holds page 1's (decodes to 2.0).
+    let pool_k_host: Vec<u8> = (0..page_size * nkv).flat_map(|_| row_1.iter().map(|x| *x)).collect();
+    let ring_k_host: Vec<u8> = (0..page_size * nkv).flat_map(|_| row_2.iter().map(|x| *x)).collect();
+    let pool_v_host: Vec<u8> = (0..page_size * nkv).flat_map(|_| row_1.iter().map(|x| *x)).collect();
+    let ring_v_host: Vec<u8> = (0..page_size * nkv).flat_map(|_| row_2.iter().map(|x| *x)).collect();
+    let table_host: Vec<i32> = [0i32, -1i32].iter().map(|x| *x).collect();
+    let q_host: Vec<f32> = (0..nt * nh * hd).map(|_| 1.0f32).collect();
+    let sink_host: Vec<f32> = vec![0.0f32; nt * nh];
+    let gate_host: Vec<f32> = vec![0.0f32; nt * nh * hd];   // sigmoid(0) = 1/2
+    let r_host: Vec<f32> = vec![0.0f32; 4];                 // dummies: nr = 0 and ext = 0, so neither is read
+    let bias_host: Vec<f32> = vec![0.0f32; 4];
+
+    let (pool_k, pool_v, ring_k, ring_v) = (up(g, &pool_k_host), up(g, &pool_v_host), up(g, &ring_k_host), up(g, &ring_v_host));
+    let (table, qb, sinkb, gateb, rb, biasb) = (up(g, &table_host), up(g, &q_host), up(g, &sink_host), up(g, &gate_host), up(g, &r_host), up(g, &bias_host));
+    let out = g.zeros::<f32>(nt * nh * hd).unwrap();
+
+    g.ink_attn_prefill_paged(qb.addr(), rb.addr(), sinkb.addr(), gateb.addr(), pool_k.addr(), pool_v.addr(),
+                             ring_k.addr(), ring_v.addr(), table.addr(), biasb.addr(), out.addr(),
+                             pos, nt, nh, nkv, hd, nr, ext, page_size).unwrap();
+    g.sync().unwrap();
+    let got = down::<f32>(g, &out);
+
+    // The reference per query token: the online softmax over the keys 0 .. pos+t plus the virtual sink (logit 0,
+    // value 0), times the gate-sigmoid. Key kp's K and V both decode to 1.0 (kp < page_size) or 2.0 (after), q is all
+    // ones, so the logit is hd * kval / sqrt(hd).
+    let scale = 1.0f32 / (hd as f32).sqrt();
+    let mut want = vec![0.0f32; nt * nh * hd];
+    for t in 0..nt {
+        let q_pos = pos + t;
+        let mut logits: Vec<f32> = vec![0.0f32];   // virtual sink logit 0
+        let mut vals: Vec<f32> = vec![0.0f32];    // virtual sink value 0
+        for kp in 0..=q_pos {
+            let kval = if kp < page_size { 1.0f32 } else { 2.0f32 };
+            logits.push((hd as f32) * kval * scale);
+            vals.push(kval);
+        }
+        let m = logits.iter().fold(-3.0e38f32, |a, b| f32::max(a, *b));
+        let ps: Vec<f32> = logits.iter().map(|x| (*x - m).exp()).collect();
+        let l: f32 = ps.iter().sum();
+        let num: f32 = ps.iter().zip(vals.iter()).map(|(p, v)| *p * *v).sum();
+        let o = num / l * 0.5;   // sigmoid(gate = 0)
+        for d in 0..nh * hd { want[t * nh * hd + d] = o; }
+    }
+
+    let worst = got.iter().zip(want.iter()).map(|(a, b)| (*a - *b).abs()).fold(0.0f32, f32::max);
+    assert!(worst < 1e-3, "paged prefill partials off by {worst}: got {:?}, want {:?}", &got, &want);
 }

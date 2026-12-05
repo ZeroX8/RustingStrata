@@ -58,6 +58,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("ink_attn_merge", include_bytes!("spv/ink_attn_merge.spv")),
     ("ink_attn_paged", include_bytes!("spv/ink_attn_paged.spv")),
     ("ink_attn_prefill", include_bytes!("spv/ink_attn_prefill.spv")),
+    ("ink_attn_prefill_paged", include_bytes!("spv/ink_attn_prefill_paged.spv")),
     ("attn_sel", include_bytes!("spv/attn_sel.spv")),
     ("vit_attn", include_bytes!("spv/vit_attn.spv")),
     ("vit_attn_cm", include_bytes!("spv/vit_attn_cm.spv")),
@@ -1590,6 +1591,15 @@ impl Backend for Vk {
         self.run("ink_attn_prefill", &[0, (hd / 32) as u32], [nt.div_ceil(4), nh, 1], &[
             &q, &r, &sink, &gate, &kc, &vc, &kc_new, &vc_new, &bias, &out,
             &(pos as u32), &(nt as u32), &(nh as u32), &(nkv as u32), &(nr as u32), &(ext as u32), &(ring.max(1) as u32), &(win as u32),
+        ])
+    }
+    fn ink_attn_prefill_paged(&self, q: u64, r: u64, sink: u64, gate: u64, pool_k: u64, pool_v: u64, ring_k: u64,
+                              ring_v: u64, page_table: u64, bias: u64, out: u64, pos: usize, nt: usize, nh: usize,
+                              nkv: usize, hd: usize, nr: usize, ext: usize, page_size: usize) -> anyhow::Result<()> {
+        ensure!(hd > 0 && hd <= 128 && hd % 32 == 0, "ink_attn_prefill_paged: unsupported hd={hd}");
+        self.run("ink_attn_prefill_paged", &[0, (hd / 32) as u32], [nt.div_ceil(4), nh, 1], &[
+            &q, &r, &sink, &gate, &pool_k, &pool_v, &ring_k, &ring_v, &page_table, &bias, &out,
+            &(pos as u32), &(nt as u32), &(nh as u32), &(nkv as u32), &(nr as u32), &(ext as u32), &(page_size as u32),
         ])
     }
     fn attn_sel(&self, q: u64, kc: u64, vc: u64, idx: u64, cnt: u64, out: u64, nt: usize, nh: usize, nkv: usize, hd: usize, ns: usize, scale: f32) -> anyhow::Result<()> {
