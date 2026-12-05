@@ -1,0 +1,127 @@
+//! The paged KV streaming runtime (`KvRuntime`) end to end on Vulkan: the real `KvPool::stream_in` copies a host-store
+//! page into a layer's ring slot, the real `KvBus::page_table` encodes the resident + streamed pages, and the paged
+//! prefill kernel reads them through that table ‒ closing the loop the isolated `tests/kv_paged.rs` manual-fill tests
+//! left open (those hand-built the pool/ring buffers and the page table; this drives the real components). Small
+//! buffers + a tiny model shape, since Ember uses ~12GB of the only GPU. q8 K / q8 V, the paged cache's target mode.
+mod common;
+use common::{down, up};
+use rusting_strata::backend::Backend;
+use rusting_strata::kv_runtime::KvRuntime;
+
+#[test]
+fn kv_runtime_streams_pages_and_paged_prefill_reads_them() {
+    // Serialize + force the q8 KV mode around Vk::new (the env race the kv_paged tests hit; see memory #100).
+    let _gpu = common::gpu_lock();
+    unsafe { std::env::set_var("STRATA_KV_K", "q8"); std::env::set_var("STRATA_KV_V", "q8"); }
+    let vk = match common::vk_new() {
+        Ok(v) => v,
+        Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
+    };
+    unsafe { std::env::remove_var("STRATA_KV_K"); std::env::remove_var("STRATA_KV_V"); }
+    let g: &dyn Backend = &vk;
+
+    // One layer, 2 pool slots, a 4-page ring slot, page_size 4, hd 64, nkv 1, nh 1, a 2-page (8-cell) context. Page 0
+    // will be resident (pool slot), page 1 streams (host store -> ring slot). nt query tokens at positions 0..nt-1, so
+    // the last token's keys span both pages.
+    let (n_layers, n_slots, n_ring, page_size, n_pages, hd, nkv, nh, nt) =
+        (1usize, 2usize, 4usize, 4usize, 2usize, 64usize, 1usize, 1usize, 8usize);
+    let (pos, nr, ext) = (0usize, 0usize, 0usize);
+    let k_row = hd + hd / 16;   // q8 row: hd i8 + hd/32 f16 scales = 68 bytes at hd 64
+    let v_row = k_row;
+    let n_kv = n_pages * page_size;   // 8
+
+    // The q8 row of a constant decoded value: hd i8 bytes of `iv` + hd/32 f16 1.0 scales (0x00 0x3C), so every value
+    // decodes to rh(iv * 1.0) = iv. Page 0 decodes to 1.0, page 1 to 2.0.
+    let mut row_1: Vec<u8> = vec![1u8; hd];
+    let mut row_2: Vec<u8> = vec![2u8; hd];
+    for _ in 0..hd / 32 {
+        row_1.push(0x00); row_1.push(0x3C);
+        row_2.push(0x00); row_2.push(0x3C);
+    }
+    assert_eq!(row_1.len(), k_row);
+    let page_1: Vec<u8> = (0..page_size).flat_map(|_| row_2.iter().map(|x| *x)).collect();   // page_size rows of 2.0
+    let page_0: Vec<u8> = (0..page_size).flat_map(|_| row_1.iter().map(|x| *x)).collect();   // page_size rows of 1.0
+    assert_eq!(page_1.len(), page_size * k_row);
+
+    // The runtime + the device pool.
+    let mut rt = KvRuntime::new(g, n_layers, n_slots, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
+
+    // Stage page 1 in the host store (K then V), the page that will stream in.
+    rt.pool.write_host(0, false, 1, &page_1).unwrap();
+    rt.pool.write_host(0, true, 1, &page_1).unwrap();
+
+    // A ubatch that writes page 0's cells (so page 0 becomes resident) and attends the whole context. prepare places
+    // page 0 in a free pool slot + finds page 1 non-resident (it streams) + assigns its ring index + queues the job.
+    let written: Vec<usize> = (0..page_size).collect();             // page 0's cells 0..page_size
+    let attended: Vec<usize> = (0..n_kv).collect();                 // the whole context
+    let (victims, streamed) = rt.prepare(&written, &attended).unwrap();
+    assert!(victims.is_empty(), "no page should be evicted with 2 slots and 1 written page");
+    assert!(streamed, "page 1 is not resident, so it streams");
+    assert_eq!(rt.synced(), true);
+
+    // Page 0 is now resident; fill its pool slot (K and V) with the 1.0 pattern, where the paged kernel will read it.
+    let slot = rt.stream.slot_of(0);
+    assert!(slot >= 0, "page 0 should be resident after prepare");
+    let slot = slot as usize;
+    let at = slot * page_size * k_row;
+    g.put(&page_0, rt.pool.pool_k_buf(0), at).unwrap();
+    g.put(&page_0, rt.pool.pool_v_buf(0), at).unwrap();
+
+    // Stream the queud job: host page 1 -> the layer's ring slot, on the copy queue; mark the layer ready.
+    rt.stream_copies(g).unwrap();
+
+    // The page table the paged kernel reads: page 0 resident (its pool slot >= 0), page 1 streamed (-1 - ring).
+    let table_host = rt.page_table(n_kv);
+    assert_eq!(table_host.len(), n_pages);
+    assert_eq!(table_host[0], slot as i32);          // page 0 resident at its pool slot
+    assert_eq!(table_host[1], -1);                   // page 1 streamed at ring 0 => -1 - 0
+
+    // The paged prefill: causal query tokens at positions pos..pos+nt-1 over the pool + ring through the page table.
+    let q_host: Vec<f32> = (0..nt * nh * hd).map(|_| 1.0f32).collect();
+    let sink_host: Vec<f32> = vec![0.0f32; nt * nh];
+    let gate_host: Vec<f32> = vec![0.0f32; nt * nh * hd];   // sigmoid(0) = 1/2
+    let r_host: Vec<f32> = vec![0.0f32; 4];                 // dummies: nr = 0 and ext = 0, so neither is read
+    let bias_host: Vec<f32> = vec![0.0f32; 4];
+    let (table, qb, sinkb, gateb, rb, biasb) =
+        (up(g, &table_host), up(g, &q_host), up(g, &sink_host), up(g, &gate_host), up(g, &r_host), up(g, &bias_host));
+    let out = g.zeros::<f32>(nt * nh * hd).unwrap();
+
+    g.ink_attn_prefill_paged(qb.addr(), rb.addr(), sinkb.addr(), gateb.addr(),
+                             rt.pool.pool_k_buf(0).addr(), rt.pool.pool_v_buf(0).addr(),
+                             rt.pool.ring_k_buf(0).addr(), rt.pool.ring_v_buf(0).addr(),
+                             table.addr(), biasb.addr(), out.addr(),
+                             pos, nt, nh, nkv, hd, nr, ext, page_size).unwrap();
+    g.sync().unwrap();
+    let got = down::<f32>(g, &out);
+
+    // The reference per query token: the online softmax over the keys 0..pos+t plus the virtual sink (logit 0, value
+    // 0), times the gate-sigmoid. Key kp's K and V decode to 1.0 (kp < page_size, the resident pool page) or 2.0 (after,
+    // the streamed ring page), q is all ones, so the logit is hd * kval / sqrt(hd).
+    let scale = 1.0f32 / (hd as f32).sqrt();
+    let mut want = vec![0.0f32; nt * nh * hd];
+    for t in 0..nt {
+        let q_pos = pos + t;
+        let mut logits: Vec<f32> = vec![0.0f32];   // virtual sink logit 0
+        let mut vals: Vec<f32> = vec![0.0f32];    // virtual sink value 0
+        for kp in 0..=q_pos {
+            let kval = if kp < page_size { 1.0f32 } else { 2.0f32 };
+            logits.push((hd as f32) * kval * scale);
+            vals.push(kval);
+        }
+        let m = logits.iter().fold(-3.0e38f32, |a, b| f32::max(a, *b));
+        let ps: Vec<f32> = logits.iter().map(|x| (*x - m).exp()).collect();
+        let l: f32 = ps.iter().sum();
+        let num: f32 = ps.iter().zip(vals.iter()).map(|(p, v)| *p * *v).sum();
+        let o = num / l * 0.5;   // sigmoid(gate = 0)
+        for d in 0..nh * hd { want[t * nh * hd + d] = o; }
+    }
+
+    let worst = got.iter().zip(want.iter()).map(|(a, b)| (*a - *b).abs()).fold(0.0f32, f32::max);
+    assert!(worst < 1e-3,
+        "paged prefill over the streamed runtime off by {worst} (table {table_host:?}): got {:?}, want {:?}",
+        &got, &want);
+
+    // Release the layer's slot (the attention read it): free for a later ubatch.
+    rt.release(0);
+    assert!(rt.bus.is_consumed(0));
+}

@@ -101,6 +101,9 @@ impl KvBus {
     /// Pages each ring slot holds.
     pub fn n_ring(&self) -> usize { self.n_ring }
 
+    /// The number of attention (KV) layers, each with its own ring slot.
+    pub fn n_layers(&self) -> usize { self.n_layers }
+
     /// Mark a layer's ring-slot copies as landed (the publisher thread sets this when the copy engine finishes):
     /// the slot now has unread data and is no longer free.
     pub fn set_ready(&mut self, layer: usize) { self.ready[layer] = true; self.consumed[layer] = false; }

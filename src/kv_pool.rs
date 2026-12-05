@@ -186,6 +186,31 @@ impl KvPool {
             Ok(())
         })
     }
+
+    /// Bytes one page's K (or V) rows hold: `page_size` cell rows.
+    pub fn page_bytes(&self, is_v: bool) -> usize { self.layout.page_size * self.layout.row_size(is_v) }
+
+    /// Copy `data` into the host store at `layer`'s K (or V) rows of `page`. The host store starts zeroed; this stages
+    /// a page's bytes (a test filling known patterns, or loading a page the host store should hold). The write-back of
+    /// an evicted dirty page (device pool slot -> host store) and the load of a page back into the pool are the
+    /// eviction copies that land with the device wiring; this is the host-store side of them.
+    pub fn write_host(&mut self, layer: usize, is_v: bool, page: usize, data: &[u8]) -> anyhow::Result<()> {
+        let off = self.layout.host_off(layer, is_v, page);
+        let bytes = self.page_bytes(is_v);
+        anyhow::ensure!(data.len() <= bytes, "write_host: {} bytes pass the {} of one {} page", data.len(), bytes, if is_v { "V" } else { "K" });
+        self.host[off..off + data.len()].copy_from_slice(data);
+        Ok(())
+    }
+
+    /// Copy `layer`'s K (or V) rows of `page` out of the host store into `out` (the read side of `write_host`, for a
+    /// test checking what streamed or for a state save).
+    pub fn read_host(&self, layer: usize, is_v: bool, page: usize, out: &mut [u8]) -> anyhow::Result<()> {
+        let off = self.layout.host_off(layer, is_v, page);
+        let bytes = self.page_bytes(is_v);
+        anyhow::ensure!(out.len() >= bytes, "read_host: {} bytes for a {}-byte {} page", out.len(), bytes, if is_v { "V" } else { "K" });
+        out[..bytes].copy_from_slice(&self.host[off..off + bytes]);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
