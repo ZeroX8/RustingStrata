@@ -35,7 +35,7 @@ impl KvBus {
             page_ring: vec![-1i32; n_pages],
             n_streamed: 0,
             ready: vec![false; n_layers],
-            consumed: vec![false; n_layers],
+            consumed: vec![true; n_layers],
         }
     }
 
@@ -101,10 +101,12 @@ impl KvBus {
     /// Pages each ring slot holds.
     pub fn n_ring(&self) -> usize { self.n_ring }
 
-    /// Mark a layer's ring-slot copies as landed (the publisher thread sets this when the copy engine finishes).
-    pub fn set_ready(&mut self, layer: usize) { self.ready[layer] = true; }
-    /// Mark a layer's ring slot as released by the attention (the copier may refill it for a later ubatch).
-    pub fn set_consumed(&mut self, layer: usize) { self.consumed[layer] = true; }
+    /// Mark a layer's ring-slot copies as landed (the publisher thread sets this when the copy engine finishes):
+    /// the slot now has unread data and is no longer free.
+    pub fn set_ready(&mut self, layer: usize) { self.ready[layer] = true; self.consumed[layer] = false; }
+    /// Mark a layer's ring slot as released by the attention (the copier may refill it for a later ubatch): the
+    /// data is consumed and the slot is free again, so `ready` clears.
+    pub fn set_consumed(&mut self, layer: usize) { self.consumed[layer] = true; self.ready[layer] = false; }
     /// Whether a layer's ring slot has landed copies the attention can read.
     pub fn is_ready(&self, layer: usize) -> bool { self.ready[layer] }
     /// Whether a layer's ring slot is released (free for the copier to refill).
@@ -114,7 +116,7 @@ impl KvBus {
     pub fn clear(&mut self) {
         for p in 0..self.page_ring.len() { self.page_ring[p] = -1; }
         self.n_streamed = 0;
-        for l in 0..self.n_layers { self.ready[l] = false; self.consumed[l] = false; }
+        for l in 0..self.n_layers { self.ready[l] = false; self.consumed[l] = true; }
     }
 }
 
@@ -178,10 +180,10 @@ impl KvCopier {
     /// How many jobs are queud and not yet popped.
     pub fn pending(&self) -> usize { self.jobs.len() }
 
-    /// Whether layer `layer`'s ring slot is free to fill (no landed-but-unread data), so the copier may queue this
-    /// layer's copies. (TODO: full correctness needs `set_consumed` to clear `ready`, so a slot is free again after
-    /// the attention reads it; that refinement lands with the threads.)
-    pub fn can_queue_layer(&self, bus: &KvBus, layer: usize) -> bool { !bus.is_ready(layer) }
+    /// Whether layer `layer`'s ring slot is free to fill (the attention has released it, so `consumed`), so the
+    /// copier may queue this layer's copies. `set_ready`/`set_consumed` keep `ready` and `consumed` exclusive, so a
+    /// slot is free again right after the attention reads it.
+    pub fn can_queue_layer(&self, bus: &KvBus, layer: usize) -> bool { bus.is_consumed(layer) }
 
     /// Record a prefetch of `copies` for ubatch `ubatch` (the next one after a decode job).
     pub fn set_prefetch(&mut self, ubatch: u64, copies: Vec<(usize, usize)>) {
@@ -273,14 +275,22 @@ mod tests {
     #[test]
     fn ready_consumed_flags_per_layer() {
         let mut bus = KvBus::new(4, 3, 8);
+        // slots start free: not ready, consumed (free to fill)
         assert!(!bus.is_ready(0));
-        assert!(!bus.is_consumed(0));
+        assert!(bus.is_consumed(0));
+        // copies landed: ready, no longer free
         bus.set_ready(1);
         assert!(bus.is_ready(1));
+        assert!(!bus.is_consumed(1));
+        // other layer untouched
         assert!(!bus.is_ready(0));
+        assert!(bus.is_consumed(0));
+        // attention released layer 2 after it had data: consumed, ready cleared
+        bus.set_ready(2);
+        assert!(bus.is_ready(2));
         bus.set_consumed(2);
+        assert!(!bus.is_ready(2));
         assert!(bus.is_consumed(2));
-        assert!(!bus.is_consumed(0));
     }
 
     #[test]
@@ -293,7 +303,7 @@ mod tests {
         assert!(!bus.synced());
         assert_eq!(bus.ring_of(1), -1);
         assert!(!bus.is_ready(0));
-        assert!(!bus.is_consumed(1));
+        assert!(bus.is_consumed(1)); // cleared: free to fill again
     }
 
     #[test]
@@ -343,15 +353,19 @@ mod tests {
     }
 
     #[test]
-    fn copier_can_queue_layer_when_slot_not_ready() {
+    fn copier_can_queue_layer_tracks_slot_free_state() {
         let mut bus = KvBus::new(4, 2, 8);
         let c = KvCopier::new();
-        // slot not ready (no unread data): free to fill
+        // slot starts free (consumed): can queue
         assert!(c.can_queue_layer(&bus, 0));
+        // copies landed: ready, not free
         bus.set_ready(0);
-        // landed-but-unread: not free
         assert!(!c.can_queue_layer(&bus, 0));
-        assert!(c.can_queue_layer(&bus, 1)); // other layer untouched
+        // attention released: free again (set_consumed cleared ready)
+        bus.set_consumed(0);
+        assert!(c.can_queue_layer(&bus, 0));
+        // other layer untouched
+        assert!(c.can_queue_layer(&bus, 1));
     }
 
     #[test]
