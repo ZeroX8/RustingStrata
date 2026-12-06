@@ -222,6 +222,9 @@ pub(super) struct Device {
     /// Positions whose rows both sides hold, and whether the device has run tokens after them.
     synced: usize,
     ahead: bool,
+    /// The paged KV streaming pool for the full-attention layer-executions (`Some` when `--kv-stream` is on). `None`
+    /// otherwise, when the contiguous `DSlot.k`/`v` caches are used. Step B wires the paged attention through it.
+    kvrt: Option<crate::kv_runtime::KvRuntime>,
 }
 
 fn up<T: crate::backend::Plain>(be: &dyn Backend, v: &[T]) -> Result<Buf> {
@@ -257,6 +260,33 @@ fn state_bytes(be: &dyn Backend, c: &Inkling2Config, kw: usize, rows: usize, nt:
     let kv = |r: usize| 2 * n_att * r * be.kv_row_words(kw);
     2 * kv(rows) + sc_bytes(c, rows) + PrefillScratch::bytes(be, c, rank, vocab_rows, nt, false)
         + Scratch::at(0, c, rank, vocab_rows).end as usize + (512 << 20)
+}
+
+/// The paged KV streaming pool for the full-attention layer-executions, when `--kv-stream` is on
+/// (`STRATA_KV_STREAM`); `None` otherwise (the contiguous `DSlot.k`/`v` caches are used). The pool keeps `n_slots`
+/// resident pages per full-attention layer in VRAM (sized from `--kv-resident-mib`, the K+V of every layer per cell;
+/// 0 = a quarter of the free VRAM) + two ring slots of `n_ring` pages the attended non-resident pages stream through.
+/// `k_row`/`v_row` are the bytes one cell's K (or V) row takes in the active KV format, so the pool is laid out like
+/// `DSlot` (value offset `(pos * nkv + kh) * hd + col`). Step B drives it per layer.
+fn paged_kvrt(be: &dyn Backend, c: &Inkling2Config, max_ctx: usize) -> Option<crate::kv_runtime::KvRuntime> {
+    if std::env::var_os("STRATA_KV_STREAM").is_none() { return None; }
+    let kw = c.n_head_kv * c.head_dim;
+    let (k_row, v_row) = (be.kv_words(kw) * 2, be.kv_words_v(kw) * 2);
+    let n_layers = (0..c.n_slot()).filter(|&il| !c.swa[layer_of(c, il)]).count();
+    if n_layers == 0 { return None; }
+    let page_size = crate::kv_stream::PAGE_SIZE;
+    let n_pages = max_ctx.div_ceil(page_size);
+    let mib = std::env::var("STRATA_KV_RESIDENT_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let resident = if mib > 0 { mib * (1 << 20) } else { be.mem_info().map_or(0, |m| m.0) / 4 };
+    let n_slots = crate::kv_stream::KvStream::slots_for(resident, n_layers * (k_row + v_row));
+    if n_slots == 0 { return None; }
+    // The ring slots hold the attended non-resident pages a ubatch streams. 256 pages is room for a decode ubatch's (a
+    // page or two) + a prefill chunk's; the lifecycle refines it against the decode/prefill budgets.
+    let n_ring = 256usize;
+    match crate::kv_runtime::KvRuntime::new(be, n_layers, n_slots, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row) {
+        Ok(rt) => Some(rt),
+        Err(e) => { crate::say!("inkling2: paged KV pool not allocated ({e:#}); the contiguous caches are used"); None }
+    }
 }
 
 /// Bytes of the attention partials for `rows` full-attention rows.
@@ -510,7 +540,10 @@ impl Device {
                 && layers.iter().all(|l| l.full_exps.is_some())
                 && (c.loop_start..c.loop_end).all(|ip| layers[ip].full_exps.as_ref().is_some_and(|fe| fe.part == 0))
                 && (c.loop_count * core) % 2 == 0;
-            Ok(Device { layers, loops, slots, out_query, out_norm, scr, sc_buf, pf: None, s, rank, all_full, rem, seg_graph, loop_nb: 0, pool, graph_keys: [0; 3], synced: 0, ahead: false })
+            // The paged KV streaming pool (Some when --kv-stream is on), allocated beside the contiguous caches; Step B
+            // drives the full-attention layers through it.
+            let kvrt = { let d = dev::get().unwrap().lock().unwrap(); paged_kvrt(&*d.parts[0].be, c, m.max_ctx) };
+            Ok(Device { layers, loops, slots, out_query, out_norm, scr, sc_buf, pf: None, s, rank, all_full, rem, seg_graph, loop_nb: 0, pool, graph_keys: [0; 3], synced: 0, ahead: false, kvrt })
         })();
         made.inspect_err(|e| crate::say!("inkling2: no room in VRAM for the decode state ({e:#}); the tokens run as prompt chunks do")).ok()
     }
