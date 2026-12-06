@@ -225,6 +225,10 @@ pub(super) struct Device {
     /// The paged KV streaming pool for the full-attention layer-executions (`Some` when `--kv-stream` is on). `None`
     /// otherwise, when the contiguous `DSlot.k`/`v` caches are used. Step B wires the paged attention through it.
     kvrt: Option<crate::kv_runtime::KvRuntime>,
+    /// The per-ubatch page table the paged kernels read (one I32 per page), uploaded once per prefill chunk / decode
+    /// step when `kvrt` is `Some`. Allocated lazily to `n_pages` I32s; its address is stable across ubatches so a
+    /// captured graph (or the kernel push constant) reads fresh content at replay.
+    paged_table: Option<Buf>,
 }
 
 fn up<T: crate::backend::Plain>(be: &dyn Backend, v: &[T]) -> Result<Buf> {
@@ -363,6 +367,14 @@ fn runs(from: usize, to: usize, ring: usize) -> impl Iterator<Item = (usize, usi
 
 impl Device {
     pub(super) fn slab_layers(&self) -> usize { self.layers.iter().filter(|l| l.full_exps.is_some()).count() }
+
+    /// The index of the full-attention layer-execution `il` among the full-attention layer-executions (its layer in the
+    /// paged pool), or `None` when `il` is not full-attention or the paged pool (`kvrt`) is off. The pool is laid out in
+    /// `il` order, so this is the count of full-attention executions before `il`.
+    fn paged_layer_of(&self, c: &Inkling2Config, il: usize) -> Option<usize> {
+        if self.kvrt.as_ref().is_none() || c.swa[layer_of(c, il)] { return None; }
+        Some((0..il).filter(|&j| !c.swa[layer_of(c, j)]).count())
+    }
 
     /// None when a token cannot run on the device: no GPU or more than one, a dense matrix that is not in VRAM, a
     /// shape the kernels do not take, a tensor trace, no room, or `STRATA_DS_DEVICE=0`.
@@ -543,7 +555,7 @@ impl Device {
             // The paged KV streaming pool (Some when --kv-stream is on), allocated beside the contiguous caches; Step B
             // drives the full-attention layers through it.
             let kvrt = { let d = dev::get().unwrap().lock().unwrap(); paged_kvrt(&*d.parts[0].be, c, m.max_ctx) };
-            Ok(Device { layers, loops, slots, out_query, out_norm, scr, sc_buf, pf: None, s, rank, all_full, rem, seg_graph, loop_nb: 0, pool, graph_keys: [0; 3], synced: 0, ahead: false, kvrt })
+            Ok(Device { layers, loops, slots, out_query, out_norm, scr, sc_buf, pf: None, s, rank, all_full, rem, seg_graph, loop_nb: 0, pool, graph_keys: [0; 3], synced: 0, ahead: false, kvrt, paged_table: None })
         })();
         made.inspect_err(|e| crate::say!("inkling2: no room in VRAM for the decode state ({e:#}); the tokens run as prompt chunks do")).ok()
     }
@@ -1180,6 +1192,25 @@ impl Device {
             be.put(&cur_host, &pf.buf, 0)?;
             (pf.p.cur, pf.p.x)
         };
+        // Paged KV: place this chunk's written pages resident, stream the attended non-resident ones through the ring
+        // slots + upload the page table the full-attention layers read through (Step B3). The eviction write-back of the
+        // victims lands with the lifecycle (B5); the no-eviction case (the pool holds the working set) has none.
+        if self.kvrt.as_ref().is_some() {
+            let written: Vec<usize> = (pos0..pos0 + nt).collect();
+            let attended: Vec<usize> = (0..pos0 + nt).collect();
+            let d = dev::get().unwrap().lock().unwrap();
+            let be = &*d.parts[0].be;
+            let (table, n_pages) = {
+                let rt = self.kvrt.as_mut().unwrap();
+                rt.prepare(&written, &attended)?;
+                rt.stream_copies(be)?;
+                (rt.page_table(pos0 + nt), rt.pool.layout.n_pages)
+            };
+            if self.paged_table.as_ref().is_none() || self.paged_table.as_ref().unwrap().len() < n_pages * 4 {
+                self.paged_table = Some(be.alloc(n_pages * 4)?);
+            }
+            be.put(&table, self.paged_table.as_ref().unwrap(), 0)?;
+        }
         let mut nb = 0usize;
         let mut visit = 0usize;
         for il in 0..c.loop_start {
@@ -1227,6 +1258,11 @@ impl Device {
             if capture_dspark { self.record_dspark_visit(visit, cur_a, nt, n)?; }
             visit += 1;
             self.prefill_layer(m, il, il, false, pos0, nt, false, &mut nb, &mut cur_a, &mut x_a)?;
+        }
+        // Release every paged layer's ring slot (its attention read it above): free for a later ubatch's stream_copies.
+        if let Some(rt) = self.kvrt.as_mut() {
+            let n = rt.bus.n_layers();
+            for l in 0..n { rt.release(l); }
         }
         let dspark_feats = if capture_dspark {
             let d = dev::get().unwrap().lock().unwrap();
@@ -1530,6 +1566,19 @@ impl Device {
                         rows, at, nh, nkv, hd, nr, c.rel_extent,
                     )?;
                 }
+            } else if !ml.swa && self.kvrt.as_ref().is_some() {
+                // Paged KV: store K/V into the layer's pool through the page table + read through it (Step B3). The
+                // clip/scale/quantize match the contiguous ink_clip_n/ink_clip_n_v below (log_alpha 0, as there), so the
+                // stored rows + the attention output are the same; only the addressing (pool via the page table) differs.
+                let pl = self.paged_layer_of(c, il).unwrap();
+                let rt = self.kvrt.as_ref().unwrap();
+                let (pool_k, pool_v) = (rt.pool.layout.pool_k_base[pl], rt.pool.layout.pool_v_base[pl]);
+                let (ring_k, ring_v) = (rt.pool.layout.ring_k_base[pl % 2], rt.pool.layout.ring_v_base[pl % 2]);
+                let (table, page_size) = (self.paged_table.as_ref().unwrap().addr(), rt.pool.layout.page_size);
+                be.ink_clip_paged(p.k2, 0, hd, nkv, nt, c.qk_clip, 0.0, 1.0, pool_k, table, pos0, 0.0, 1.0, 0, page_size)?;
+                be.ink_clip_paged(p.v2, 0, hd, nkv, nt, 0.0, c.eps, 1.0, pool_v, table, pos0, 0.0, 1.0, 1, page_size)?;
+                be.ink_attn_prefill_paged(p.q, p.r, p.sink, p.og, pool_k, pool_v, ring_k, ring_v, table, l.rel_bias.addr(), p.att,
+                    pos0, nt, nh, nkv, hd, nr, c.rel_extent, page_size)?;
             } else {
                 let (kd, vd, at0, kvr) = if ml.swa {
                     (pf.kc_tmp.addr(), pf.vc_tmp.addr(), 0, nt)
