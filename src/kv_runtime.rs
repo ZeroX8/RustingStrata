@@ -68,6 +68,21 @@ impl KvRuntime {
         Ok((victims, streamed))
     }
 
+    /// Write back the evicted victims' K+V from the pool slots into the host store (the eviction write-back), so a
+    /// later stream-in of an evicted-and-attended page reads correct bytes instead of zeroed ones. Only the victims the
+    /// host store should hold (`saved`: written since they were loaded) are copied ‒ a clean page's slot rows are not
+    /// its KV. The synchronous `dtoh` lands them before `stream_copies` queues the stream-ins ‒ the
+    /// write-back-before-stream-in ordering the fork gets with the job's `wb` event on the compute stream (a page can be
+    /// both evicted + attended in the same ubatch, so its write-back must reach the host store before the stream-in
+    /// reads that page). Call between `prepare` (which returns the victims) + `stream_copies`.
+    pub fn write_back(&mut self, gpu: &dyn Backend, victims: &[(usize, usize)]) -> anyhow::Result<()> {
+        let mut saved: Vec<(usize, usize)> = Vec::new();
+        for &(page, slot) in victims {
+            if self.stream.is_saved(page) { saved.push((page, slot)); }
+        }
+        self.pool.write_back(gpu, &saved)
+    }
+
     /// Execute the queud copy job(s) on the backend's copy queue: for each layer whose ring slot is free (its previous
     /// reader released it), stream the job's `(page, ring)` pairs host->device into that layer's ring slot; then join
     /// the copy queue so the paged attention, dispatched after this, reads landed data; mark every streamed layer ready.

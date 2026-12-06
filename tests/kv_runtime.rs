@@ -125,3 +125,88 @@ fn kv_runtime_streams_pages_and_paged_prefill_reads_them() {
     rt.release(0);
     assert!(rt.bus.is_consumed(0));
 }
+
+#[test]
+fn kv_writeback_evicted_page_streams_back_with_its_values() {
+    // The eviction write-back + the write-back-before-stream-in ordering, on a 2-page context with a single pool slot:
+    // page 0 is resident, then a ubatch writes page 1 (evicting page 0) **and** attends page 0, so page 0 is both
+    // evicted (its KV must reach the host store) + attended-but-non-resident (it streams host->ring). Without the
+    // write-back landing before the stream-in reads the host store, the ring would get zeroed bytes. Small buffers,
+    // q8 K / q8 V (the paged cache's target mode), serialized around Vk::new like the test above.
+    let _gpu = common::gpu_lock();
+    unsafe { std::env::set_var("STRATA_KV_K", "q8"); std::env::set_var("STRATA_KV_V", "q8"); }
+    let vk = match common::vk_new() {
+        Ok(v) => v,
+        Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
+    };
+    unsafe { std::env::remove_var("STRATA_KV_K"); std::env::remove_var("STRATA_KV_V"); }
+    let g: &dyn Backend = &vk;
+
+    // One layer, a single pool slot (so writing a second page evicts the first), a 4-page ring slot, page_size 4, hd 64,
+    // a 2-page (8-cell) context.
+    let (n_layers, n_slots, n_ring, page_size, n_pages, hd) = (1usize, 1usize, 4usize, 4usize, 2usize, 64usize);
+    let k_row = hd + hd / 16;   // q8 row: hd i8 + hd/32 f16 scales = 68 bytes at hd 64
+    let v_row = k_row;
+    let n_kv = n_pages * page_size;   // 8
+
+    // Page 0's pattern: page_size rows that decode to 1.0 (hd i8 bytes of 1 + hd/32 f16 1.0 scales). Distinct from the
+    // zeroed ring a missing write-back would leave, so the byte comparison below is meaningful.
+    let mut row_1: Vec<u8> = vec![1u8; hd];
+    for _ in 0..hd / 32 { row_1.push(0x00); row_1.push(0x3C); }
+    assert_eq!(row_1.len(), k_row);
+    let page_0: Vec<u8> = (0..page_size).flat_map(|_| row_1.iter().map(|x| *x)).collect();
+    assert_eq!(page_0.len(), page_size * k_row);
+
+    let mut rt = KvRuntime::new(g, n_layers, n_slots, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
+
+    // Ub 1: write page 0 (it becomes resident in the single slot) + attend page 0. No eviction (one written page, one
+    // slot). Then fill the pool slot (K and V) with page_0's pattern, where the write-back will read it from.
+    let written0: Vec<usize> = (0..page_size).collect();
+    let attended0: Vec<usize> = (0..page_size).collect();
+    let (victims0, _) = rt.prepare(&written0, &attended0).unwrap();
+    assert!(victims0.is_empty(), "one written page + one slot: nothing evicted");
+    let slot = rt.stream.slot_of(0);
+    assert!(slot >= 0, "page 0 resident after ub 1");
+    let slot = slot as usize;
+    let at = slot * page_size * k_row;
+    g.put(&page_0, rt.pool.pool_k_buf(0), at).unwrap();
+    g.put(&page_0, rt.pool.pool_v_buf(0), at).unwrap();
+    g.sync().unwrap();
+
+    // Ub 2: write page 1 (needs the slot -> evicts page 0, the LRU victim) + attend the whole context (pages 0 + 1).
+    // Page 0 is now both evicted + attended-but-non-resident: it streams back host->ring, + its write-back must land
+    // first. Page 1 is assigned to page 0's old slot, but its KV is not written until an attention runs (none here), so
+    // the slot still holds page_0's rows for the write-back to read.
+    let written1: Vec<usize> = (page_size..n_kv).collect();   // page 1's cells
+    let attended1: Vec<usize> = (0..n_kv).collect();          // pages 0 + 1
+    let (victims1, streamed1) = rt.prepare(&written1, &attended1).unwrap();
+    assert_eq!(victims1.len(), 1);
+    assert_eq!(victims1[0].0, 0, "page 0 is the evicted victim");
+    assert_eq!(victims1[0].1, slot, "from the single pool slot");
+    assert!(streamed1, "page 0 is non-resident, so it streams back");
+    assert!(!rt.stream.is_resident(0), "page 0 evicted");
+    assert!(rt.stream.is_resident(1), "page 1 placed in the freed slot");
+
+    // Write page 0's pool slot -> host store (K+V, synchronous dtoh), then stream it host->ring. The dtoh lands before
+    // stream_copies queues the stream-in, so the ring reads the written-back bytes, not zeroed ones.
+    rt.write_back(g, &victims1).unwrap();
+    assert!(rt.stream.is_saved(0), "page 0 saved: the host store holds its KV after the write-back");
+    rt.stream_copies(g).unwrap();
+    g.sync().unwrap();
+
+    // Verify the ring slot's page 0 (ring index 0) holds page_0's pattern: copy the ring buffer's page 0 back to the
+    // host + compare the raw bytes (K then V).
+    let mut got_k: Vec<u8> = vec![0u8; page_size * k_row];
+    g.dtoh(rt.pool.ring_k_buf(0), 0, &mut got_k).unwrap();
+    assert_eq!(got_k, page_0, "the ring slot's page 0 K holds the evicted page's written-back values");
+    let mut got_v: Vec<u8> = vec![0u8; page_size * v_row];
+    g.dtoh(rt.pool.ring_v_buf(0), 0, &mut got_v).unwrap();
+    assert_eq!(got_v, page_0, "the ring slot's page 0 V holds the evicted page's written-back values");
+
+    // The host store holds page 0's KV too (the write-back landed there before the stream-in read it).
+    let mut host_k: Vec<u8> = vec![0u8; page_size * k_row];
+    rt.pool.read_host(0, false, 0, &mut host_k).unwrap();
+    assert_eq!(host_k, page_0, "the host store holds page 0's write-back");
+
+    rt.release(0);
+}

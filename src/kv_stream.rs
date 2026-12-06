@@ -94,6 +94,11 @@ impl KvStream {
     /// The pool slot a resident page sits in, -1 when not resident.
     pub fn slot_of(&self, page: usize) -> i32 { self.page_slot[page] }
 
+    /// Whether the host store holds this page's KV (it was evicted after a write, or loaded from the host). An evicted
+    /// page needs its write-back (device pool -> host store) only when this holds ‒ it was dirty since it was loaded,
+    /// so its pool-slot rows are the page's current KV + must reach the host store before its slot is reused.
+    pub fn is_saved(&self, page: usize) -> bool { self.saved[page] != 0 }
+
     /// Pool row of a cell whose page is resident, else -1.
     pub fn row(&self, cell: usize) -> i64 {
         let page = self.page_of(cell);
@@ -134,7 +139,6 @@ impl KvStream {
         for &cell in written {
             let page = self.page_of(cell);
             self.last_use[page] = self.tick;
-            self.dirty[page] = 1;
             if !touched.contains(&page) { touched.push(page); }
         }
         for &page in touched.iter() {
@@ -170,6 +174,11 @@ impl KvStream {
                 None => {} // could not place; leave it out
             }
         }
+        // Mark the written pages dirty **after** placement (the fork's order): `assign` clears dirty (a freshly loaded
+        // page is clean), so marking it in the loop above would lose the mark for a page written + newly placed in this
+        // ubatch ‒ it would evict clean later + skip its write-back, losing its KV. Marking here marks every written
+        // page dirty, whether it was already resident or just placed.
+        for &page in touched.iter() { self.dirty[page] = 1; }
         victims
     }
 
@@ -325,5 +334,20 @@ mod tests {
         assert!(!kv.is_resident(1));
         assert_eq!(kv.row(0), -1);
         assert!(kv.page_runs(2 * PAGE_SIZE).is_empty());
+    }
+
+    #[test]
+    fn written_page_is_dirty_after_assign_so_evict_saves_it() {
+        // The dirty mark must be set **after** placement: `assign` clears dirty (a freshly loaded page is clean), so a
+        // page written + newly placed in this ubatch would otherwise evict clean later + skip its write-back, losing
+        // its KV. 2 pages, 1 slot: write page 0 (assigned, freshly placed), then write page 1 (evicts page 0).
+        let mut kv = KvStream::new(PAGE_SIZE, 2, 1, 0, 128);
+        kv.prepare(&[0]);
+        assert!(kv.dirty[0] != 0, "a page written + newly placed this ubatch must be dirty (assign must not clear it)");
+        let victims = kv.prepare(&[PAGE_SIZE]); // page 1 needs the slot -> evicts page 0 (the LRU victim)
+        assert_eq!(victims.len(), 1);
+        assert_eq!(victims[0].0, 0);
+        assert!(kv.saved[0] != 0, "evicting a dirty page marks it saved, so its write-back is queued");
+        assert!(kv.is_saved(0));
     }
 }

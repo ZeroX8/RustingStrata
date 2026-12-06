@@ -211,6 +211,31 @@ impl KvPool {
         out[..bytes].copy_from_slice(&self.host[off..off + bytes]);
         Ok(())
     }
+
+    /// Write back the evicted `(page, slot)` victims' K+V from the device pool slots into the host store (the eviction
+    /// write-back). Each victim's slot rows are copied device->host for every layer's K + V, so the host store holds
+    /// the page + a later stream-in (host->ring) of it reads correct bytes instead of zeroed ones. The copies are
+    /// synchronous (`Backend::dtoh` blocks: HIP waits its stream then memcpys, Vulkan flushes its command buffer +
+    /// copies out of staging), so they land before the caller's `stream_copies` queues the stream-ins ‒ the
+    /// write-back-before-stream-in ordering the fork gets with the job's `wb` event recorded on the compute stream.
+    /// A victim's slot may be reused by a page written this ubatch, but that page's KV is written by the attention
+    /// **after** this, so the slot still holds the victim's rows here. Call between `KvStream::prepare` (which returns
+    /// the victims) + `KvRuntime::stream_copies`.
+    pub fn write_back(&mut self, gpu: &dyn Backend, victims: &[(usize, usize)]) -> anyhow::Result<()> {
+        let n_layers = self.layout.n_layers;
+        for &(page, slot) in victims {
+            for l in 0..n_layers {
+                for is_v in [false, true] {
+                    let off = slot * self.layout.page_size * self.layout.row_size(is_v);
+                    let bytes = self.page_bytes(is_v);
+                    let at = self.layout.host_off(l, is_v, page);
+                    let src: &Buf = if is_v { &self.pool_v[l] } else { &self.pool_k[l] };
+                    gpu.dtoh(src, off, &mut self.host[at..at + bytes])?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
