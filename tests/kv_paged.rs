@@ -165,3 +165,75 @@ fn ink_attn_prefill_paged_reads_pool_and_ring_by_page_table() {
     let worst = got.iter().zip(want.iter()).map(|(a, b)| (*a - *b).abs()).fold(0.0f32, f32::max);
     assert!(worst < 1e-3, "paged prefill partials off by {worst}: got {:?}, want {:?}", &got, &want);
 }
+
+/// f16 bits to f32, the normal case (the q8 block scales ~0.008..0.016 are normal); enough to dequantize the store's
+/// output host-side. Subnormals and inf/nan are not needed here.
+fn h2f(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = (h >> 10) & 0x1F;
+    let man = h & 0x3FF;
+    sign * (1.0 + man as f32 / 1024.0) * (2.0f32).powf(exp as f32 - 15.0)
+}
+
+/// The paged clip+store kernel's page-aware addressing: hand-build a zeroed pool + a page table (page 0 -> slot 0,
+/// page 1 -> slot 1), store known q8 K values through `ink_clip_paged` (page 0's cells 1.0, page 1's 2.0), read the
+/// pool back, dequantize each cell's row + check it landed in its own page's slot at the right value. The identity
+/// clip (a large `thr`) makes the stored value the quantized input, so the dequantized row round-trips to 1.0 / 2.0;
+/// a cell written to the wrong page's slot would dequantize to the other page's value, past the tolerance.
+#[test]
+fn ink_clip_paged_stores_pages_by_page_table() {
+    let _gpu = common::gpu_lock();
+    unsafe { std::env::set_var("STRATA_KV_K", "q8"); std::env::set_var("STRATA_KV_V", "q8"); }
+    let vk = match common::vk_new() {
+        Ok(v) => v,
+        Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
+    };
+    unsafe { std::env::remove_var("STRATA_KV_K"); std::env::remove_var("STRATA_KV_V"); }
+    let g: &dyn Backend = &vk;
+
+    // nkv 1, hd 64 (w = 64), page_size 4, 2 pool slots (page 0 -> slot 0, page 1 -> slot 1), 8 cells (2 pages).
+    let (nkv, hd, page_size, n_slots, nt) = (1usize, 64usize, 4usize, 2usize, 8usize);
+    let (rows, pos0) = (nkv, 0usize);
+    let k_row = hd + hd / 16;                       // q8 row: hd i8 + hd/32 f16 scales = 68 bytes
+    let pool_bytes = n_slots * page_size * k_row;  // 2 * 4 * 68 = 544
+
+    // The zeroed pool + the page table (page 0 -> slot 0, page 1 -> slot 1, both resident).
+    let pool = g.zeros::<u16>(pool_bytes / 2).unwrap();
+    let table_host: Vec<i32> = [0i32, 1i32].iter().map(|x| *x).collect();
+    let table = up(g, &table_host);
+
+    // The K input, [nt][rows][hd]: each cell's hd values are 1.0 (page 0) or 2.0 (page 1).
+    let x_host: Vec<f32> = (0..nt * rows * hd).map(|i| {
+        let cell = i / (rows * hd);
+        if cell < page_size { 1.0f32 } else { 2.0f32 }
+    }).collect();
+    let x = up(g, &x_host);
+
+    // Store K (which = 0) into the pool. A large thr makes the clip the identity (f = 1), so the stored value is the
+    // quantized input; log_alpha 0 (no position scaling), mul 1.
+    g.ink_clip_paged(x.addr(), 0, hd, rows, nt, 1e6, 1.0, 1.0, pool.addr(), table.addr(),
+                     pos0, 0.0, 1.0, 0, page_size).unwrap();
+    g.sync().unwrap();
+    let got = down::<u8>(g, &pool);
+    assert_eq!(got.len(), pool_bytes);
+
+    // Dequantize each cell's row + check it is at its own page's slot at the right value. The pool value offset of
+    // (cell, head 0, col) is (phys * rows + 0) * hd + col with phys = slot * page_size + within; kv_put maps that to
+    // the q8 bytes: i8 at byte phys * k_row + col, the f16 block scale at u16 word (phys * k_row + hd) / 2 + col / 32.
+    let mut worst = 0.0f32;
+    for cell in 0..nt {
+        let (page, within) = (cell / page_size, cell % page_size);
+        let slot = table_host[page] as usize;
+        let phys = slot * page_size + within;
+        let want = if cell < page_size { 1.0f32 } else { 2.0f32 };
+        for col in 0..hd {
+            let i8 = (got[phys * k_row + col] as i8) as f32;
+            let word = (phys * k_row + hd) / 2 + col / 32;
+            let scale = h2f((got[2 * word] as u16) | ((got[2 * word + 1] as u16) << 8));
+            let deq = i8 * scale;
+            worst = f32::max(worst, (deq - want).abs());
+        }
+    }
+    assert!(worst < 0.05,
+        "paged store dequantized off by {worst} (a page landed in the wrong slot?): table {table_host:?}");
+}

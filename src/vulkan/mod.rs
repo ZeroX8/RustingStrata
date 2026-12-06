@@ -66,6 +66,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("vit_bias", include_bytes!("spv/vit_bias.spv")),
     ("vit_rope", include_bytes!("spv/vit_rope.spv")),
     ("ink_clip", include_bytes!("spv/ink_clip.spv")),
+    ("ink_clip_paged", include_bytes!("spv/ink_clip_paged.spv")),
     ("ink_conv", include_bytes!("spv/ink_conv.spv")),
     ("ink_conv_batch", include_bytes!("spv/ink_conv_batch.spv")),
     ("ink_ctrl_gate", include_bytes!("spv/ink_ctrl_gate.spv")),
@@ -1559,6 +1560,19 @@ impl Backend for Vk {
         self.run("ink_clip", &[], [rows, nt, 1], &[
             &x, &scale, &dst, &pos_ptr, &(w as u32), &thr, &eps, &mul,
             &0u32, &(ring as u32), &0u32, &log_alpha, &fl, &1u32,
+        ])
+    }
+    fn ink_clip_paged(&self, x: u64, scale: u64, w: usize, rows: usize, nt: usize,
+                      thr: f32, eps: f32, mul: f32, dst: u64, page_table: u64,
+                      pos0: usize, log_alpha: f32, log_floor: f32, which: u32, page_size: usize) -> anyhow::Result<()> {
+        ensure!(w <= 128, "ink_clip_paged: w={w} > 128");
+        // The paged store supports the non-turbo KV modes (f16/q8/q4/q2); the shader has no turbo rotation yet.
+        ensure!(self.0.kv_k_mode < 4 && self.0.kv_v_mode < 4, "ink_clip_paged: turbo KV (mode >= 4) is not supported yet");
+        ensure!(!(self.0.kv_k_mode > 0 || self.0.kv_v_mode > 0) || dst == 0 || w % 32 == 0, "ink_clip_paged: quantized KV requires w % 32 == 0 (got {w})");
+        let fl = if log_alpha == 0.0 && log_floor == 0.0 { 1.0 } else { log_floor };
+        self.run("ink_clip_paged", &[], [rows, nt, 1], &[
+            &x, &scale, &dst, &0u64, &page_table, &(w as u32), &thr, &eps, &mul,
+            &(pos0 as u32), &log_alpha, &fl, &which, &(page_size as u32),
         ])
     }
     fn ink_attn(&self, q: u64, r: u64, sink: u64, gate: u64, k: u64, v: u64, bias: u64, sc: u64, out: u64, rows: usize, at: usize, nh: usize, nkv: usize, hd: usize, nr: usize, ext: usize) -> anyhow::Result<()> {

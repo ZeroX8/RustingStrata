@@ -482,6 +482,20 @@ pub trait Backend: Send {
     ) -> anyhow::Result<()> {
         self.ink_clip_pos(x, scale, w, rows, nt, thr, eps, mul, dst, dst_ring, pos_ptr, log_alpha, log_floor)
     }
+    /// Paged clip + store: the paged half of `ink_clip`. Clips + scales the K/V value (the block-sum norm + the
+    /// log-alpha position scaling), writes the clipped value back in place, then stores it quantized into the paged
+    /// pool at the row the page table resolves for the cell `pos0 + tok` (the written cells' pages are resident by
+    /// `prepare`), as `(phys * rows + row) * w + t` with `phys = slot * page_size + within` ‒ the same offset the
+    /// paged attention kernels read, so `kv_put` writes the bytes `ldkv` reads back. `dst` is the layer's pool K (or
+    /// V) base, `which` the K (0) or V (1) cache format, `page_table` the I32 page table. Supports KV_MODE 0/1/2/3;
+    /// the turbo modes are not in yet.
+    fn ink_clip_paged(
+        &self, _x: u64, _scale: u64, _w: usize, _rows: usize, _nt: usize,
+        _thr: f32, _eps: f32, _mul: f32, _dst: u64, _page_table: u64,
+        _pos0: usize, _log_alpha: f32, _log_floor: f32, _which: u32, _page_size: usize,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("{}: paged KV clip+store not implemented", self.name())
+    }
     /// Attention of one token over `rows` key and value rows (`nkv * hd` wide in active KV format; the token's own row is `at`, the
     /// row before it `at - 1` modulo `rows`). Logit: q.k / sqrt(hd) + r.bias[distance] (distance < `ext`) - sink, a
     /// softmax with one more logit of 0, times sigmoid(gate). `hd` divides 128. `sc`: `nh * rows.div_ceil(64) * (hd + 2)`
