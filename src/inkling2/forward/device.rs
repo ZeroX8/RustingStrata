@@ -568,6 +568,11 @@ impl Device {
     /// The model starts over: nothing is shared with the host's rows.
     pub(super) fn forget(&mut self) {
         (self.synced, self.ahead) = (0, false);
+        // Paged KV: the cache was cleared (a new conversation) ‒ forget every page + the ring state, + drop the page
+        // table (the next prefill/decode re-allocates + re-uploads it). The pool buffers stay allocated; the pages
+        // written next overwrite the slots they need, + the cleared page state marks the rest absent until then.
+        if let Some(rt) = self.kvrt.as_mut() { rt.clear(); }
+        self.paged_table = None;
     }
 
     /// Save conv histories and SWA ring buffers for fast prefix rollback (full-attention KV rows `< pos` are untouched by later tokens).
