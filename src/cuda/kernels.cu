@@ -4739,6 +4739,43 @@ extern "C" __global__ void ink_clip(float* x, const float* scale, int w, float t
     }
 }
 
+// Paged clip + store: the paged half of `ink_clip`. The same clip (block-sum norm + the log-alpha position scaling) +
+// the in-place write-back of the clipped value, but the KV row is resolved through the page table instead of a
+// contiguous ring: the cell this token writes is `pos0 + tok`, its page's pool slot is `page_table[page]` (>= 0, the
+// written cells' pages are resident by `prepare`), so the value offset is `(phys * rows + row) * w + t` with
+// `phys = slot * page_size + within` ‒ the same `(phys * nkv + kh) * hd + col` the paged attention kernels read, so
+// `kv_store_one` writes the bytes `ldkv1_at` reads back. `which` selects the K (0) or V (1) cache half. Supports
+// KV_MODE 0/1/2/3 (f16/q8/q4/q2); the turbo modes' rotation is not in here yet.
+extern "C" __global__ void ink_clip_paged(float* x, const float* scale, int w, float thr, float eps, float mul,
+                                          u16* dst, const int* page_table, int pos0, float log_alpha, float log_floor,
+                                          int which, const int* pos_ptr, int page_size) {
+    int t = threadIdx.x, row = blockIdx.x, tok = blockIdx.y, rows = gridDim.x;
+    size_t at = ((size_t)tok * rows + row) * w + t, sc_at = (size_t)row * w + t;
+    float v = 0.f;
+    if (t < w) { v = x[at]; if (scale) v *= scale[sc_at]; }
+    float ss = block_sum(v * v);
+    int eff_pos0 = pos_ptr ? *pos_ptr : pos0;
+    float eff_mul = mul;
+    if (log_alpha != 0.f) eff_mul *= 1.f + log_alpha * logf(fmaxf((float)(eff_pos0 + tok + 1) / log_floor, 1.f));
+    float f = (thr > 0.f ? fminf(thr / (sqrtf(ss) + 1e-6f), 1.f) : 1.f / sqrtf(ss / (float)w + eps)) * eff_mul;
+    if (t < w) { v *= f; x[at] = v; }
+    if (dst) {
+        // The cell this token writes, its page's pool slot through the page table, + the physical row in the pool.
+        int cell = eff_pos0 + tok;
+        int page = cell / page_size, within = cell % page_size;
+        int slot = page_table[page];
+        int phys = slot * page_size + within;   // the written cells' pages are resident (slot >= 0)
+        size_t dat = ((size_t)phys * rows + row) * w + t;
+        bool active = t < w;
+        // mode < 4 (f16/q8/q4/q2): kv_store_one quantizes + stores the clipped value; turbo is not in here yet.
+        if (which == 0) {
+            if (active) kv_store_one<K_MODE, TQ_KBITS>(dst, dat, w, v, 1.0f);
+        } else {
+            if (active) kv_store_one<V_MODE, TQ_VBITS>(dst, dat, w, v, 1.0f);
+        }
+    }
+}
+
 // Attention of one token in two launches. Supports KV_MODE 0/1/2/3 via ldkv1_at().
 template <int HEAD>
 __device__ __forceinline__ void ink_attn_scalar(const float* q, const float* r, const float* sink, const u16* k, const u16* v,

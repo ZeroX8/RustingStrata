@@ -628,10 +628,10 @@ fn drm_free(total: usize, bus: Option<&str>) -> Option<usize> {
 /// plus the kernels `kernels.cu` compiles only under `STRATA_HIP`.
 fn kernel_names() -> Vec<String> {
     let mut v = crate::cuda::kernel_names(false);
-    // `ink_attn_paged` is in the shared `kernels.cu` but only the HIP backend wires it for now (the paged KV stream
-    // targets this card), so it rides the HIP-only list rather than the shared `KERNELS` (whose count the CUDA
-    // `kernel_names` tests pin).
-    v.extend(["mla_attn_wmma", "idx_score_wmma", "mla_qpack", "ink_attn_paged"].map(String::from));
+    // `ink_attn_paged` / `ink_clip_paged` are in the shared `kernels.cu` but only the HIP backend wires them for now
+    // (the paged KV stream targets this card), so they ride the HIP-only list rather than the shared `KERNELS` (whose
+    // count the CUDA `kernel_names` tests pin).
+    v.extend(["mla_attn_wmma", "idx_score_wmma", "mla_qpack", "ink_attn_paged", "ink_clip_paged"].map(String::from));
     v
 }
 
@@ -1087,6 +1087,17 @@ impl Backend for Gpu {
         let fl = if log_alpha == 0.0 && log_floor == 0.0 { 1.0 } else { log_floor };
         launch!(self, "ink_clip", cfg((rows as u32, nt as u32), 128, 0),
             x, scale, w as i32, thr, eps, mul, dst, 0i32, ring as i32, 0i32, log_alpha, fl, pos_ptr);
+        Ok(())
+    }
+
+    fn ink_clip_paged(&self, x: u64, scale: u64, w: usize, rows: usize, nt: usize, thr: f32, eps: f32, mul: f32,
+                      dst: u64, page_table: u64, pos0: usize, log_alpha: f32, log_floor: f32, which: u32, page_size: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(w <= 128, "ink_clip_paged: w={w} > 128");
+        anyhow::ensure!(crate::cuda::kv_mode() == 0 || dst == 0 || w % 32 == 0, "ink_clip_paged: quantized KV requires w % 32 == 0 (got {w})");
+        let fl = if log_alpha == 0.0 && log_floor == 0.0 { 1.0 } else { log_floor };
+        // The paged store supports the non-turbo KV modes (f16/q8/q4/q2); the shader has no turbo rotation yet.
+        launch!(self, "ink_clip_paged", cfg((rows as u32, nt as u32), 128, 0),
+            x, scale, w as i32, thr, eps, mul, dst, page_table, pos0 as i32, log_alpha, fl, which as i32, 0u64, page_size as i32);
         Ok(())
     }
 
