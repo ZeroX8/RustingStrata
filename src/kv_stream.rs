@@ -124,10 +124,11 @@ impl KvStream {
 
     /// Make every page that `written` cells touch resident. Free slots are filled; when none is free, the LRU
     /// victim (the resident page least recently touched, never one written this ubatch) is evicted to make room.
-    /// Returns the pages evicted to make room, in eviction order.
-    pub fn prepare(&mut self, written: &[usize]) -> Vec<usize> {
+    /// Returns the `(page, slot)` pairs evicted to make room, in eviction order ‒ the slot the page held before it
+    /// left, so the write-back of its K/V to the host store can find it before a written page overwrites the slot.
+    pub fn prepare(&mut self, written: &[usize]) -> Vec<(usize, usize)> {
         self.tick += 1;
-        let mut victims: Vec<usize> = Vec::new();
+        let mut victims: Vec<(usize, usize)> = Vec::new();
         // Distinct pages touched, in first-touch order.
         let mut touched: Vec<usize> = Vec::new();
         for &cell in written {
@@ -158,7 +159,7 @@ impl KvStream {
                     Some(v) => {
                         let vslot = self.page_slot[v] as usize; // capture before evict clears it
                         self.evict(v);
-                        victims.push(v);
+                        victims.push((v, vslot));
                         slot = Some(vslot);
                     }
                     None => continue, // no victim and no free slot: the page stays out (Phase 2 streams it)
@@ -247,7 +248,7 @@ mod tests {
         kv.prepare(&[0]);
         let victims = kv.prepare(&[2 * PAGE_SIZE]); // page 2 needs a slot; page 1 is LRU
         assert_eq!(victims.len(), 1);
-        assert_eq!(victims[0], 1);
+        assert_eq!(victims[0].0, 1);
         assert!(!kv.is_resident(1));
         assert!(kv.is_resident(2));
         assert!(kv.is_resident(0));
@@ -262,7 +263,7 @@ mod tests {
         let victims = kv.prepare(&[0, 2 * PAGE_SIZE]);
         // page 0 was resident; page 2 needs a slot; the only non-written resident is page 1, so page 1 goes
         assert_eq!(victims.len(), 1);
-        assert_eq!(victims[0], 1);
+        assert_eq!(victims[0].0, 1);
         assert!(kv.is_resident(0));
         assert!(kv.is_resident(2));
     }
@@ -300,7 +301,7 @@ mod tests {
         kv.prepare(&[3 * PAGE_SIZE]);
         let victims = kv.prepare(&[4 * PAGE_SIZE]);
         assert_eq!(victims.len(), 1);
-        assert_eq!(victims[0], 0);       // page 0 was the LRU victim
+        assert_eq!(victims[0].0, 0);       // page 0 was the LRU victim
         assert!(!kv.is_resident(0));     // and is now evicted, leaving a gap at page 0
         // resident: pages 1,2,3 in slots 1,2,3 and page 4 in the freed slot 0
         let runs = kv.page_runs(5 * PAGE_SIZE);

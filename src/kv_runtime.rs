@@ -51,9 +51,10 @@ impl KvRuntime {
     /// Before a ubatch that writes `written` cells and attends `attended` (both in `[0, n_kv)`): place the written
     /// pages resident (free slots first, evicting the LRU victim when none is free), find the attended pages that are
     /// not resident (they stream this ubatch), assign their packed ring indices, and queue the copy job when any page
-    /// streams. Returns the pages evicted to make room (their write-back to the host store is a follow-on) and whether
-    /// this ubatch streams. Mirrors `llama_kv_stream::prepare`'s placement + job queue, minus the write-back.
-    pub fn prepare(&mut self, written: &[usize], attended: &[usize]) -> anyhow::Result<(Vec<usize>, bool)> {
+    /// streams. Returns the `(page, slot)` pairs evicted to make room (their K/V write-back to the host store hangs off
+    /// the slot, before a written page overwrites it) and whether this ubatch streams. Mirrors
+    /// `llama_kv_stream::prepare`'s placement + job queue.
+    pub fn prepare(&mut self, written: &[usize], attended: &[usize]) -> anyhow::Result<(Vec<(usize, usize)>, bool)> {
         let victims = self.stream.prepare(written);
         let stream_pages = self.bus.stream_pages(&self.stream, attended);
         let jobs = self.bus.assign_ring(&stream_pages)?;
