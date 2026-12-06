@@ -376,6 +376,11 @@ impl Device {
         Some((0..il).filter(|&j| !c.swa[layer_of(c, j)]).count())
     }
 
+    /// Whether the paged KV pool is on (`--kv-stream`). When so, the full-attention layers read/write the pool through
+    /// the page table instead of the contiguous `DSlot.k`/`v`, + the decode runs one by one (out of the captured graphs;
+    /// `ink_attn_paged_pos`, paged decode inside graphs, is the perf follow-on).
+    fn paged(&self) -> bool { self.kvrt.as_ref().is_some() }
+
     /// None when a token cannot run on the device: no GPU or more than one, a dense matrix that is not in VRAM, a
     /// shape the kernels do not take, a tensor trace, no room, or `STRATA_DS_DEVICE=0`.
     pub(super) fn new(m: &Inkling2Model) -> Option<Self> {
@@ -886,6 +891,9 @@ impl Device {
     /// positions (the attention's row bound) and when a buffer moves. False: the caller runs the layers one by one.
     fn core_graph(&mut self, m: &Inkling2Model, pos: usize, nb: &mut usize) -> bool {
         let c = &m.cfg;
+        // Paged KV: the core runs one by one (out of the graphs), the paged attention reading the pool through the page
+        // table; `ink_attn_paged_pos` (paged decode inside graphs) is the perf follow-on.
+        if self.paged() { return false; }
         if !(c.loop_start..c.loop_end).all(|ip| self.layers[ip].full_exps.as_ref().is_some_and(|fe| fe.part == 0)) { return false; }
         let (n, core, o) = (c.n_embd, c.loop_end - c.loop_start, self.scr.addr());
         let n_pre = *nb;
@@ -960,6 +968,25 @@ impl Device {
             if !self.ahead { self.to_device(m, be, pos).expect("inkling2 device state"); }
             be.put(&cur, &self.scr, ((self.s.cur - o) / 4) as usize).unwrap();
         }
+        // Paged KV: this decode step's streaming coordination (Step B4) ‒ place the written cell's page resident, stream
+        // the attended non-resident pages through the ring slots + upload the page table. The paged full-attention layers
+        // run one by one below (out of the graphs), reading the pool through this table.
+        if self.paged() {
+            let written: Vec<usize> = vec![pos];
+            let attended: Vec<usize> = (0..pos + 1).collect();
+            let d = lock();
+            let be = &*d.parts[0].be;
+            let (table, n_pages) = {
+                let rt = self.kvrt.as_mut().unwrap();
+                rt.prepare(&written, &attended).expect("inkling2 paged decode prepare");
+                rt.stream_copies(be).expect("inkling2 paged decode stream");
+                (rt.page_table(pos + 1), rt.pool.layout.n_pages)
+            };
+            if self.paged_table.as_ref().is_none() || self.paged_table.as_ref().unwrap().len() < n_pages * 4 {
+                self.paged_table = Some(be.alloc(n_pages * 4).expect("inkling2 paged table alloc"));
+            }
+            be.put(&table, self.paged_table.as_ref().unwrap(), 0).expect("inkling2 paged table upload");
+        }
         let mut nb = 0;
         for il in 0..c.loop_start { self.layer(m, il, il, false, pos, &mut nb); }
         // Every pass of the core starts from the prelude output.
@@ -992,6 +1019,11 @@ impl Device {
             }
         }
         for il in c.loop_end..c.n_layer { self.layer(m, il, il, false, pos, &mut nb); }
+        // Release every paged layer's ring slot (its attention read it above): free for a later step's stream_copies.
+        if let Some(rt) = self.kvrt.as_mut() {
+            let n = rt.bus.n_layers();
+            for l in 0..n { rt.release(l); }
+        }
         nb
     }
 
@@ -1010,7 +1042,7 @@ impl Device {
         let pos = m.toks.len();
         assert!(pos < m.max_ctx, "context is limited to {} tokens", m.max_ctx);
         assert!((tok as usize) < m.tok_embd.rows, "token {tok} is outside the vocabulary");
-        if self.all_full || self.seg_graph {
+        if (self.all_full || self.seg_graph) && !self.paged() {
             let t = std::time::Instant::now();
             let (logits, _) = self.step_fast(m, tok, false);
             m.lap(7, t);
@@ -1034,7 +1066,7 @@ impl Device {
         let pos = m.toks.len();
         assert!(pos < m.max_ctx, "context is limited to {} tokens", m.max_ctx);
         assert!((tok as usize) < m.tok_embd.rows, "token {tok} is outside the vocabulary");
-        if self.all_full || self.seg_graph {
+        if (self.all_full || self.seg_graph) && !self.paged() {
             let t = std::time::Instant::now();
             let (_, id) = self.step_fast(m, tok, true);
             m.lap(7, t);
@@ -1989,6 +2021,25 @@ impl Device {
                 be.ink_clip_pos(s.r, l.rel_clip.addr(), nr, nh, 1, c.rel_clip, 0.0, 1.0, 0, 1, s.pos, log_alpha, c.log_floor)
             })?;
             be.ink_attn_pos(s.q, s.r, s.sink, s.og, ds.k.addr(), ds.v.addr(), l.rel_bias.addr(), self.sc_buf.addr(), s.att, max_rows, ring, s.pos, nh, nkv, hd, nr, c.rel_extent)?;
+        } else if !ml.swa && self.kvrt.as_ref().is_some() {
+            // Paged KV decode: store K/V into the layer's pool through the page table + attend through it (Step B4),
+            // out of the captured graphs (the caller runs the paged layers one by one). The clip/scale/quantize match
+            // the contiguous ink_clip_n/ink_clip_n_v below; ink_attn_paged merges the partialls with the gate into out.
+            let pl = self.paged_layer_of(c, il).unwrap();
+            let rt = self.kvrt.as_ref().unwrap();
+            let (pool_k, pool_v) = (rt.pool.layout.pool_k_base[pl], rt.pool.layout.pool_v_base[pl]);
+            let (ring_k, ring_v) = (rt.pool.layout.ring_k_base[pl % 2], rt.pool.layout.ring_v_base[pl % 2]);
+            let (table, page_size) = (self.paged_table.as_ref().unwrap().addr(), rt.pool.layout.page_size);
+            let (k_row, v_row) = (rt.pool.layout.k_row, rt.pool.layout.v_row);
+            let rows = pos + 1;
+            be.batch(&mut || {
+                be.ink_clip_n(s.q, l.q_clip.addr(), hd, nh, 1, c.qk_clip, 0.0, 1.0, 0, 0, 1, pos, log_alpha, c.log_floor)?;
+                be.ink_clip_paged(s.k, 0, hd, nkv, 1, c.qk_clip, 0.0, 1.0, pool_k, table, pos, 0.0, 1.0, 0, page_size)?;
+                be.ink_clip_paged(s.v, 0, hd, nkv, 1, 0.0, c.eps, 1.0, pool_v, table, pos, 0.0, 1.0, 1, page_size)?;
+                be.ink_clip_n(s.r, l.rel_clip.addr(), nr, nh, 1, c.rel_clip, 0.0, 1.0, 0, 0, 1, pos, log_alpha, c.log_floor)
+            })?;
+            be.ink_attn_paged(s.q, s.r, s.sink, s.og, pool_k, pool_v, ring_k, ring_v, table, l.rel_bias.addr(), self.sc_buf.addr(), s.att,
+                rows, pos, nh, nkv, hd, nr, c.rel_extent, page_size, k_row, v_row)?;
         } else {
             let (rows, at) = if ml.swa { ((pos + 1).min(c.n_swa), pos % c.n_swa) } else { (pos + 1, pos) };
             be.batch(&mut || {
