@@ -508,9 +508,10 @@ pub trait Backend: Send {
     /// are resolved through `page_table` (`page_table[logical / page_size]`: >= 0 a device-pool slot, `< 0` `-1 - ring`
     /// a ring-slot page) instead of a contiguous ring. `pool_k`/`pool_v`/`ring_k`/`ring_v` are the layer's pool and ring
     /// slot bases, `k_row`/`v_row` the mode's bytes per K/V row. Partials land in `sc` as `ink_attn`'s
-    /// (`nh * rows.div_ceil(64) * (hd + 2)` floats) for `ink_attn_merge`. The decode half of the paged KV stream.
-    fn ink_attn_paged(&self, _q: u64, _r: u64, _sink: u64, _pool_k: u64, _pool_v: u64, _ring_k: u64, _ring_v: u64,
-                      _page_table: u64, _bias: u64, _sc: u64, _rows: usize, _pos: usize, _nh: usize, _nkv: usize,
+    /// (`nh * rows.div_ceil(64) * (hd + 2)` floats); like `ink_attn`, the wrapper combines them with `gate` into `out`
+    /// via `ink_attn_merge`. The decode half of the paged KV stream.
+    fn ink_attn_paged(&self, _q: u64, _r: u64, _sink: u64, _gate: u64, _pool_k: u64, _pool_v: u64, _ring_k: u64, _ring_v: u64,
+                      _page_table: u64, _bias: u64, _sc: u64, _out: u64, _rows: usize, _pos: usize, _nh: usize, _nkv: usize,
                       _hd: usize, _nr: usize, _ext: usize, _page_size: usize, _k_row: usize, _v_row: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: paged KV decode attention not implemented", self.name())
     }

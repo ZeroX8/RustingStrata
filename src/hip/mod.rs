@@ -1117,14 +1117,15 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn ink_attn_paged(&self, q: u64, r: u64, sink: u64, pool_k: u64, pool_v: u64, ring_k: u64, ring_v: u64,
-                      page_table: u64, bias: u64, sc: u64, rows: usize, pos: usize, nh: usize, nkv: usize,
+    fn ink_attn_paged(&self, q: u64, r: u64, sink: u64, gate: u64, pool_k: u64, pool_v: u64, ring_k: u64, ring_v: u64,
+                      page_table: u64, bias: u64, sc: u64, out: u64, rows: usize, pos: usize, nh: usize, nkv: usize,
                       hd: usize, nr: usize, ext: usize, page_size: usize, k_row: usize, v_row: usize) -> anyhow::Result<()> {
         let chunks = rows.div_ceil(64) as u32;
         launch!(self, "ink_attn_paged", cfg((nh as u32, chunks), 128, 0),
             q, r, sink, pool_k, pool_v, ring_k, ring_v, page_table, bias, sc,
             rows as i32, pos as i32, nkv as i32, hd as i32, nr as i32, ext as i32,
             page_size as i32, k_row as i32, v_row as i32);
+        launch!(self, "ink_attn_merge", cfg((nh as u32, 1), 128, 0), sc, gate, out, chunks as i32, hd as i32);
         Ok(())
     }
 
@@ -1493,6 +1494,7 @@ mod tests {
         let table_host: Vec<i32> = [0i32, -1i32].iter().map(|x| *x).collect();
         let q_host: Vec<f32> = (0..nh * hd).map(|_| 1.0f32).collect();
         let sink_host: Vec<f32> = vec![0.0f32; nh];
+        let gate_host: Vec<f32> = vec![0.0f32; nh * hd];   // the merge's output gate; this test checks the partials, not out
         let r_host: Vec<f32> = vec![0.0f32; 4];   // dummies: nr = 0 and ext = 0, so neither is read
         let bias_host: Vec<f32> = vec![0.0f32; 4];
 
@@ -1503,6 +1505,7 @@ mod tests {
             g.alloc(table_host.len() * 4).unwrap(), g.alloc(q_host.len() * 4).unwrap(),
             g.alloc(sink_host.len() * 4).unwrap(), g.alloc(r_host.len() * 4).unwrap(),
             g.alloc(bias_host.len() * 4).unwrap(), g.alloc(nh * chunks * (hd + 2) * 4).unwrap());
+        let (gateb, out) = (g.alloc(gate_host.len() * 4).unwrap(), g.alloc(nh * hd * 4).unwrap());
         g.put(&pool_k_host, &pool_k, 0).unwrap();
         g.put(&pool_v_host, &pool_v, 0).unwrap();
         g.put(&ring_k_host, &ring_k, 0).unwrap();
@@ -1510,11 +1513,12 @@ mod tests {
         g.put(&table_host, &table, 0).unwrap();
         g.put(&q_host, &qb, 0).unwrap();
         g.put(&sink_host, &sinkb, 0).unwrap();
+        g.put(&gate_host, &gateb, 0).unwrap();
         g.put(&r_host, &rb, 0).unwrap();
         g.put(&bias_host, &biasb, 0).unwrap();
 
-        g.ink_attn_paged(qb.addr(), rb.addr(), sinkb.addr(), pool_k.addr(), pool_v.addr(), ring_k.addr(),
-                         ring_v.addr(), table.addr(), biasb.addr(), sc.addr(), rows, pos, nh, nkv, hd, nr, ext,
+        g.ink_attn_paged(qb.addr(), rb.addr(), sinkb.addr(), gateb.addr(), pool_k.addr(), pool_v.addr(), ring_k.addr(),
+                         ring_v.addr(), table.addr(), biasb.addr(), sc.addr(), out.addr(), rows, pos, nh, nkv, hd, nr, ext,
                          page_size, k_row, v_row).unwrap();
         g.sync().unwrap();
         let got: Vec<f32> = g.get(&sc, 0, nh * chunks * (hd + 2)).unwrap();

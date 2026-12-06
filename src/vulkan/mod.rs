@@ -1585,8 +1585,8 @@ impl Backend for Vk {
         self.run("ink_attn", &[], [nh, chunks, 1], &[&q, &r, &sink, &k, &v, &bias, &sc, &pos_ptr, &0u32, &0u32, &(ring.max(1) as u32), &(nh as u32), &(nkv as u32), &(hd as u32), &(nr as u32), &(ext as u32)])?;
         self.run("ink_attn_merge", &[], [nh, 1, 1], &[&sc, &gate, &out, &(chunks as u32), &(hd as u32)])
     }
-    fn ink_attn_paged(&self, q: u64, r: u64, sink: u64, pool_k: u64, pool_v: u64, ring_k: u64, ring_v: u64,
-                      page_table: u64, bias: u64, sc: u64, rows: usize, pos: usize, nh: usize, nkv: usize,
+    fn ink_attn_paged(&self, q: u64, r: u64, sink: u64, gate: u64, pool_k: u64, pool_v: u64, ring_k: u64, ring_v: u64,
+                      page_table: u64, bias: u64, sc: u64, out: u64, rows: usize, pos: usize, nh: usize, nkv: usize,
                       hd: usize, nr: usize, ext: usize, page_size: usize, _k_row: usize, _v_row: usize) -> anyhow::Result<()> {
         // Vulkan's `ldkv` derives the row stride from `hd` + KV_MODE, so `k_row`/`v_row` are not needed here (the HIP
         // kernel takes them for its byte addressing); they ride the shared Backend signature.
@@ -1595,7 +1595,8 @@ impl Backend for Vk {
             &q, &r, &sink, &pool_k, &pool_v, &ring_k, &ring_v, &page_table, &bias, &sc,
             &(rows as u32), &(pos as u32), &(nh as u32), &(nkv as u32), &(hd as u32), &(nr as u32),
             &(ext as u32), &(page_size as u32),
-        ])
+        ])?;
+        self.run("ink_attn_merge", &[], [nh, 1, 1], &[&sc, &gate, &out, &(chunks as u32), &(hd as u32)])
     }
     fn ink_attn_prefill(
         &self, q: u64, r: u64, sink: u64, gate: u64, kc: u64, vc: u64, kc_new: u64, vc_new: u64, bias: u64, out: u64,

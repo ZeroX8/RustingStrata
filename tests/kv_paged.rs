@@ -52,15 +52,17 @@ fn ink_attn_paged_reads_pool_and_ring_by_page_table() {
     let table_host: Vec<i32> = [0i32, -1i32].iter().map(|x| *x).collect();
     let q_host: Vec<f32> = (0..nh * hd).map(|_| 1.0f32).collect();
     let sink_host: Vec<f32> = vec![0.0f32; nh];
+    let gate_host: Vec<f32> = vec![0.0f32; nh * hd];   // the merge's output gate; this test checks the partials, not out
     let r_host: Vec<f32> = vec![0.0f32; 4];   // dummies: nr = 0 and ext = 0, so neither is read
     let bias_host: Vec<f32> = vec![0.0f32; 4];
 
     let (pool_k, pool_v, ring_k, ring_v) = (up(g, &pool_k_host), up(g, &pool_v_host), up(g, &ring_k_host), up(g, &ring_v_host));
     let (table, qb, sinkb, rb, biasb) = (up(g, &table_host), up(g, &q_host), up(g, &sink_host), up(g, &r_host), up(g, &bias_host));
     let sc = g.zeros::<f32>(nh * chunks * (hd + 2)).unwrap();
+    let (gateb, out) = (up(g, &gate_host), g.zeros::<f32>(nh * hd).unwrap());
 
-    g.ink_attn_paged(qb.addr(), rb.addr(), sinkb.addr(), pool_k.addr(), pool_v.addr(), ring_k.addr(),
-                     ring_v.addr(), table.addr(), biasb.addr(), sc.addr(), rows, pos, nh, nkv, hd, nr, ext,
+    g.ink_attn_paged(qb.addr(), rb.addr(), sinkb.addr(), gateb.addr(), pool_k.addr(), pool_v.addr(), ring_k.addr(),
+                     ring_v.addr(), table.addr(), biasb.addr(), sc.addr(), out.addr(), rows, pos, nh, nkv, hd, nr, ext,
                      page_size, k_row, v_row).unwrap();
     g.sync().unwrap();
     let got = down::<f32>(g, &sc);
@@ -84,6 +86,13 @@ fn ink_attn_paged_reads_pool_and_ring_by_page_table() {
     let worst = got.iter().zip(want.iter()).map(|(a, b)| (*a - *b).abs()).fold(0.0f32, f32::max);
     assert!(worst < 1e-3,
         "paged partials off by {worst} (mx {mx}, z {z}, wsum {wsum}): got {:?}, want {:?}", &got, &want);
+
+    // The merge combines the partials with the gate into out: out[d] = sigmoid(gate[d]) * wsum[d] / z. gate is 0
+    // (sigmoid 1/2) + V is constant per page, so wsum is the same for every dim: out[d] = 0.5 * wsum / z.
+    let got_out = down::<f32>(g, &out);
+    let want_out = 0.5f32 * wsum / z;
+    let worst_out = got_out.iter().map(|a| (a - want_out).abs()).fold(0.0f32, f32::max);
+    assert!(worst_out < 1e-3, "paged decode out off by {worst_out} (want {want_out}): got {:?}", &got_out);
 }
 
 /// The paged prefill kernel's pointer math, same isolation as the decode test: hand-fill the pool slot and the ring
