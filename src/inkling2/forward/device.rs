@@ -1236,6 +1236,11 @@ impl Device {
             be.put(&cur_host, &pf.buf, 0)?;
             (pf.p.cur, pf.p.x)
         };
+        // Optional prefill phase breakdown (STRATA_KV_PROF): time the paged streaming coordination (prepare + write-back
+        // + load + the ring stream-ins + the table upload) against the layer compute, so a benchmark can see where the
+        // prefill time goes ‒ the KV DMA / bookkeeping vs the attention + FFN. Gated, so it costs nothing normally.
+        let kv_prof = std::env::var_os("STRATA_KV_PROF").is_some();
+        let t_stream = std::time::Instant::now();
         // Paged KV: place this chunk's written pages resident, stream the attended non-resident ones through the ring
         // slots + upload the page table the full-attention layers read through (Step B3). The eviction write-back of the
         // victims (pool->host, before the stream-ins read them) lands here too; the no-eviction case has no victims.
@@ -1262,6 +1267,8 @@ impl Device {
             }
             be.put(&table, self.paged_table.as_ref().unwrap(), 0)?;
         }
+        let stream_ms = t_stream.elapsed().as_secs_f64() * 1e3;
+        let t_compute = std::time::Instant::now();
         let mut nb = 0usize;
         let mut visit = 0usize;
         for il in 0..c.loop_start {
@@ -1309,6 +1316,10 @@ impl Device {
             if capture_dspark { self.record_dspark_visit(visit, cur_a, nt, n)?; }
             visit += 1;
             self.prefill_layer(m, il, il, false, pos0, nt, false, &mut nb, &mut cur_a, &mut x_a)?;
+        }
+        let compute_ms = t_compute.elapsed().as_secs_f64() * 1e3;
+        if kv_prof {
+            crate::say!("KVPROF chunk at {pos0} +{nt} tok: stream {stream_ms:.2} ms, layers {compute_ms:.2} ms");
         }
         // Release every paged layer's ring slot (its attention read it above): free for a later ubatch's stream_copies.
         if let Some(rt) = self.kvrt.as_mut() {

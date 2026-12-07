@@ -375,7 +375,9 @@ mod tests {
         assert_eq!(victims1.len(), 1);
         assert!(reloads1.is_empty(), "the evicted page is a victim, not a reload");
         assert!(kv.is_saved(0), "evicted page 0 is saved");
-        let (victims2, reloads2) = kv.prepare(&[0]);           // page 0 re-promoted -> a reload
+        let (victims2, reloads2) = kv.prepare(&[0]);           // page 0 re-promoted -> a reload (evicting page 1)
+        assert_eq!(victims2.len(), 1);
+        assert_eq!(victims2[0].0, 1, "page 1 is evicted to make room for the re-promoted page 0");
         assert_eq!(reloads2.len(), 1);
         assert_eq!(reloads2[0].0, 0, "the re-promoted saved page is the reload");
         assert!(!kv.is_saved(0), "assign cleared saved after capturing the reload");
