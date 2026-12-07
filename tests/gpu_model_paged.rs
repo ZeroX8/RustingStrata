@@ -3,26 +3,29 @@
 //! same values (tests/kv_paged_attn.rs), so the whole path (paged store, paged attention, and the streaming
 //! coordination: prepare → write-back → reload → stream-ins → page table) must not move the logits.
 //! The model is a small synthetic dense `qwen3` built on disk (the model.rs `sensenova_loop` test's pattern), so the
-//! test needs no external model file: 16 all-attention layers, n_embd 64, 2 query heads of 64 over 1 KV head, ff 128,
-//! vocab 32, deterministic pseudo-random f32 weights. q8 K/V (the paged cache's target mode): a K/V row is
-//! 64*17/16 = 68 bytes, so one layer's K+V page is 2*68*256 = 34816 bytes and the 16 layers' 557056-byte slot fits
-//! STRATA_KV_RESIDENT_MIB=1 exactly once ‒ a single resident pool slot. The context spans two pages (ctx 512, page
-//! 256): the last prefill chunk writes page 1, evicting page 0, whose KV writes back to the host store and streams
-//! back through the ring in the same ubatch; every decode step streams page 0 again. Vulkan only (the paged kernels'
-//! home backend; the CUDA/HIP mirror follows). Serialized around Vk::new like the kv tests.
+//! test needs no external model file: 16 all-attention layers, n_embd 64, 8 query heads of 256 over 2 KV heads (the
+//! qwen4exp cache geometry: hd 256, GQA 8:2), ff 128, vocab 32, deterministic pseudo-random f32 weights. q8 K/V (the
+//! paged cache's target mode): a K/V row is 512*17/16 = 544 bytes, so one layer's K+V page is 2*544*256 = 278528
+//! bytes ‒ past the 64 KiB inline-copy limit, so the stream-ins take the backend's staging path, as the real model's
+//! do. The 16 layers' 4456448-byte slot fits STRATA_KV_RESIDENT_MIB=5 exactly once (one resident pool slot), and
+//! STRATA_KV_RING_PAGES=8 keeps the ring slots small (2.2 MB a layer). The context spans 8 pages (ctx 2048): the
+//! prefill chunks evict the early pages, whose KV writes back to the host store and streams back through the ring in
+//! later ubatches (several pages at a time, as a long context's attended set does); every decode step streams the
+//! evicted pages again. Vulkan only (the paged kernels' home backend; the CUDA/HIP mirror follows). Serialized
+//! around Vk::new like the kv tests.
 mod common;
 use rusting_strata::{backend::Backend, gguf::Gguf, gpu_model::GpuModel, kv_stream::PAGE_SIZE, model::Model, ops};
 
 const N_LAYER: usize = 16;
 const N_EMBD: usize = 64;
-const N_HEAD: usize = 2;
-const N_KV: usize = 1;
-const HD: usize = 64;
+const N_HEAD: usize = 8;
+const N_KV: usize = 2;
+const HD: usize = 256;
 const N_FF: usize = 128;
 const VOCAB: usize = 32;
-const CTX: usize = 512;
-const CHUNK: usize = 64;
-const N_IDS: usize = 300;
+const CTX: usize = 2048;
+const CHUNK: usize = 256;
+const N_IDS: usize = 1024;
 const NSTEP: usize = 6;
 
 /// Build the synthetic dense qwen3 GGUF in `dir` (tensor dims in the ggml order the codebase uses: `[in, out]`,
@@ -102,12 +105,15 @@ fn run(p: &std::path::Path, kv_stream: bool) -> anyhow::Result<(Vec<u32>, Vec<f3
         std::env::set_var("STRATA_KV_Q8", "1");
         if kv_stream {
             std::env::set_var("STRATA_KV_STREAM", "1");
-            // One slot: the 16 layers' K+V slot (557056 bytes) fits 1 MB exactly once, so the context's page 1
-            // evicts page 0 and the eviction write-back + the ring stream-in run for real.
-            std::env::set_var("STRATA_KV_RESIDENT_MIB", "1");
+            // One slot: the 16 layers' K+V slot (4456448 bytes) fits 5 MB exactly once, so the context's early pages
+            // evict and the eviction write-back + the ring stream-ins run for real, several pages at a time. The ring
+            // slots stay small (8 pages a layer) so the test fits beside other GPU work.
+            std::env::set_var("STRATA_KV_RESIDENT_MIB", "5");
+            std::env::set_var("STRATA_KV_RING_PAGES", "8");
         } else {
             std::env::remove_var("STRATA_KV_STREAM");
             std::env::remove_var("STRATA_KV_RESIDENT_MIB");
+            std::env::remove_var("STRATA_KV_RING_PAGES");
         }
     }
     let g = Gguf::open(p)?;
@@ -134,6 +140,7 @@ fn run(p: &std::path::Path, kv_stream: bool) -> anyhow::Result<(Vec<u32>, Vec<f3
         std::env::remove_var("STRATA_KV_Q8");
         std::env::remove_var("STRATA_KV_STREAM");
         std::env::remove_var("STRATA_KV_RESIDENT_MIB");
+        std::env::remove_var("STRATA_KV_RING_PAGES");
     }
     Ok((toks, pre))
 }
