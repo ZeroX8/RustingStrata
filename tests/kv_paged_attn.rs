@@ -222,3 +222,86 @@ fn paged_attention_matches_contiguous_f16() {
     g.sync().unwrap();
     assert_same("prefill f16", &down::<f32>(g, &outp2), &down::<f32>(g, &outc2));
 }
+
+/// The qwen4exp shape the paged path had not covered: q8 at hd 256 (272-byte head rows: 256 i8 + 8 f16 scales),
+/// GQA 16:2, the output gate, and QSA's selection on both sides ‒ decode's `sel` cell list and prefill's block mask
+/// `qm` ‒ across a resident pool page and a streamed ring page. The caches are built by the stores themselves (the
+/// paged store must land the contiguous store's exact bytes at hd 256, K and V), then each attention reads its side:
+/// page 0 from the pool, page 1 from the ring. Any q8 scale-stride or kv_resolve stride bug at hd 256 moves bits here.
+#[test]
+fn kv_paged_q8_hd256_qsa_q_gate_matches_contiguous() {
+    let _gpu = common::gpu_lock();
+    let vk = match vk_for_q8() {
+        Ok(v) => v,
+        Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
+    };
+    let g: &dyn Backend = &vk;
+
+    let (hd, nh, nkv, page_size, n_pages, nt, t_pre) = (256usize, 16usize, 2usize, 4usize, 2usize, 1usize, 8usize);
+    let (n_kv, n) = (n_pages * page_size, nkv * hd);          // 8 positions, 512 values each
+    let k_row = hd + hd / 16;                                  // 272 bytes per (position, head) row
+    let pos_bytes = nkv * k_row;                               // 544 bytes per position
+    let scale = 1.0f32 / (hd as f32).sqrt();
+    // Distinct values per value index, so a wrong physical row or scale stride lands different bytes.
+    let k_host: Vec<f32> = (0..n_kv * n).map(|i| ((i * 2654435761usize) % 4096) as f32 / 64.0 - 32.0).collect();
+    let v_host: Vec<f32> = (0..n_kv * n).map(|i| ((i * 1103515245usize) % 2048) as f32 / 64.0 - 16.0).collect();
+    let (kb, vb, step0) = (up(g, &k_host), up(g, &v_host), up(g, &[0i32]));
+
+    // Both caches built by the stores: contiguous at positions 0..8, paged with both pages resident (table [0, 1]).
+    let (kc, vc) = (g.zeros::<u8>(n_kv * pos_bytes).unwrap(), g.zeros::<u8>(n_kv * pos_bytes).unwrap());
+    // The pool holds n_slots pages of page_size positions each: n_pages * page_size * pos_bytes bytes.
+    let (pool_k, pool_v) = (g.zeros::<u8>(n_pages * page_size * pos_bytes).unwrap(), g.zeros::<u8>(n_pages * page_size * pos_bytes).unwrap());
+    let table_store = up(g, &[0i32, 1i32]);
+    g.kv_store(kb.addr(), vb.addr(), kc.addr(), vc.addr(), n, n_kv, step0.addr(), hd).unwrap();
+    g.kv_store_paged(kb.addr(), vb.addr(), pool_k.addr(), pool_v.addr(), table_store.addr(), n, n_kv, step0.addr(), hd, page_size).unwrap();
+    g.sync().unwrap();
+    let (got_k, want_k) = (down::<u8>(g, &pool_k), down::<u8>(g, &kc));
+    let (got_v, want_v) = (down::<u8>(g, &pool_v), down::<u8>(g, &vc));
+    assert_eq!(got_k, want_k, "the paged store's bytes differ from the contiguous store's at hd 256 (K)");
+    assert_eq!(got_v, want_v, "the paged store's bytes differ from the contiguous store's at hd 256 (V)");
+
+    // The attention layout: page 0 resident at pool slot 0, page 1 streamed at ring page 0 (the ring holds slot 1's
+    // rows). The tables: [0, -1].
+    let slot_bytes = page_size * pos_bytes;
+    let (ring_k, ring_v) = (up(g, &got_k[slot_bytes..]), up(g, &got_v[slot_bytes..]));
+    let table_attn = up(g, &[0i32, -1i32]);
+
+    // The output gate: distinct finite values, 2 * hd per head (as the model's `qg` buffers).
+    let qg_host: Vec<f32> = (0..t_pre * nh * 2 * hd).map(|i| (i % 7) as f32 * 0.25 - 0.75).collect();
+    let qgb = up(g, &qg_host);
+
+    // Decode: one token at position 7, QSA's sel cell list spanning both pages (count 5: cells 0, 2, 3, 5, 7).
+    let sst = 16usize;
+    let mut sel_host = vec![0i32; sst];
+    sel_host[0] = 5;
+    sel_host[1..6].copy_from_slice(&[0, 2, 3, 5, 7]);
+    let selb = up(g, &sel_host);
+    let (qc, qp) = (up(g, &vec![0.5f32; nh * hd]), up(g, &vec![0.5f32; nh * hd]));
+    let step7 = up(g, &[7i32, 0]);
+    let part_sz = nt * nh * ATT_SPLITS * (hd + 2);
+    for gq_min in [0i32, i32::MAX] {
+        let (out_c, out_p) = (g.zeros::<f32>(nt * nh * hd).unwrap(), g.zeros::<f32>(nt * nh * hd).unwrap());
+        let (part_c, part_p) = (g.zeros::<f32>(part_sz).unwrap(), g.zeros::<f32>(part_sz).unwrap());
+        g.attn_decode_q(qc.addr(), kc.addr(), vc.addr(), qgb.addr(), out_c.addr(), part_c.addr(), step7.addr(),
+            nh, nkv, hd, scale, gq_min, nt, 0, selb.addr(), sst, 0, 0).unwrap();
+        g.attn_decode_q_paged(qc.addr(), pool_k.addr(), pool_v.addr(), ring_k.addr(), ring_v.addr(), table_attn.addr(),
+            qgb.addr(), out_p.addr(), part_p.addr(), step7.addr(), nh, nkv, hd, scale, gq_min, nt, page_size, 0,
+            selb.addr(), sst, 0, 0).unwrap();
+        g.sync().unwrap();
+        assert_same(&format!("decode q8 hd 256 sel gq_min {gq_min}"), &down::<f32>(g, &out_p), &down::<f32>(g, &out_c));
+    }
+
+    // Prefill: 8 causal query tokens at positions 0..8, QSA's block mask (mw 1 word a row): every row selects block 0
+    // (page 0); rows 4..8 also select block 1 (page 1).
+    let mw = 1usize;
+    let qm_host: Vec<u32> = (0..t_pre).map(|r| if r >= 4 { 0b11 } else { 0b01 }).collect();
+    let qmb = up(g, &qm_host);
+    let (q_pre_c, q_pre_p) = (up(g, &vec![0.25f32; t_pre * nh * hd]), up(g, &vec![0.25f32; t_pre * nh * hd]));
+    let (out_c, out_p) = (g.zeros::<f32>(t_pre * nh * hd).unwrap(), g.zeros::<f32>(t_pre * nh * hd).unwrap());
+    g.attn_prefill_m(q_pre_c.addr(), kc.addr(), vc.addr(), qgb.addr(), out_c.addr(), step0.addr(),
+        t_pre, nh, nkv, hd, scale, qmb.addr(), mw, 0, 0).unwrap();
+    g.attn_prefill_m_paged(q_pre_p.addr(), pool_k.addr(), pool_v.addr(), ring_k.addr(), ring_v.addr(), table_attn.addr(),
+        qgb.addr(), out_p.addr(), step0.addr(), t_pre, nh, nkv, hd, scale, page_size, qmb.addr(), mw, 0, 0).unwrap();
+    g.sync().unwrap();
+    assert_same("prefill q8 hd 256 qm", &down::<f32>(g, &out_p), &down::<f32>(g, &out_c));
+}

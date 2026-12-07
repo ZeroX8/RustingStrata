@@ -152,6 +152,16 @@ impl KvRuntime {
         for p in 0..n_pages {
             table.push(if self.stream.is_resident(p) { self.stream.slot_of(p) } else if ring_of[p] >= 0 { -1 - ring_of[p] } else { i32::MIN });
         }
+        if std::env::var_os("STRATA_KV_DEBUG").is_some() {
+            let resident = table.iter().filter(|&&e| e >= 0).count();
+            let absent = table.iter().filter(|&&e| e == i32::MIN).count();
+            // Every attended cell's page must resolve (resident or streamed): a MIN entry under an attended cell
+            // would clamp to ring page 0 in kv_resolve and read the wrong rows.
+            let uncovered = attended.iter().filter(|&&c| (c as usize) < n_kv && table[c / self.stream.page_size] == i32::MIN).count();
+            crate::say!("kvdbg layer {pl}: attended {} cells, streamed {} pages, table: {resident} resident, {absent} absent, {uncovered} uncovered, head {:?}",
+                attended.len(), jobs.len(), &table[..table.len().min(8)]);
+            debug_assert_eq!(uncovered, 0, "an attended cell's page is absent from layer {pl}'s table");
+        }
         Ok(table)
     }
 
