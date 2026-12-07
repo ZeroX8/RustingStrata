@@ -703,6 +703,32 @@ pub trait Backend: Send {
         self.attn_decode_gq(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, sink, win)?;
         Ok(0)
     }
+    /// `kv_store` into the layer's paged pool: each written token's cell resolves through `page_table` (the written
+    /// pages are resident by `prepare`, so their entries are pool slots) and the K/V rows land at the pool's physical
+    /// rows, position-major like the contiguous cache. `pool_k`/`pool_v` the layer's K/V pool bases. Supports
+    /// KV_MODE 0..3; the turbo modes are not in yet (written pages never stream, so no ring side).
+    fn kv_store_paged(&self, _k: u64, _v: u64, _pool_k: u64, _pool_v: u64, _page_table: u64, _n: usize, _t: usize,
+                      _step: u64, _hd: usize, _page_size: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: paged KV store not implemented", self.name())
+    }
+    /// `attn_decode_q` over the paged KV pool: `pool_k`/`pool_v` the layer's K/V pool bases, a streamed page's rows
+    /// read from the ring slot bases `ring_k`/`ring_v`, and each key position resolves through `page_table`
+    /// (`page_table[key / page_size]`: >= 0 a pool slot, < 0 `-1 - ring` a ring-slot page). The query rows, gate,
+    /// partials, QSA cell lists, sink and window are as `attn_decode_q`'s; `attn_merge` combines the partials as there.
+    fn attn_decode_q_paged(&self, _q: u64, _pool_k: u64, _pool_v: u64, _ring_k: u64, _ring_v: u64, _page_table: u64,
+                           _qg: u64, _out: u64, _part: u64, _step: u64, _nh: usize, _nkv: usize, _hd: usize,
+                           _scale: f32, _gq_min: i32, _nt: usize, _page_size: usize, _xq: u64, _sel: u64,
+                           _sst: usize, _sink: u64, _win: usize) -> anyhow::Result<u64> {
+        anyhow::bail!("{}: paged decode attention not implemented", self.name())
+    }
+    /// `attn_prefill_m` over the paged KV pool: `nt` query tokens at positions `step[0] .. step[0] + t - 1`, each
+    /// attending its causal keys through `page_table` (as `attn_decode_q_paged` resolves them). The QSA mask
+    /// (`qm`/`mw`), sink and window are as `attn_prefill_m`'s.
+    fn attn_prefill_m_paged(&self, _q: u64, _pool_k: u64, _pool_v: u64, _ring_k: u64, _ring_v: u64, _page_table: u64,
+                            _qg: u64, _out: u64, _step: u64, _t: usize, _nh: usize, _nkv: usize, _hd: usize,
+                            _scale: f32, _page_size: usize, _qm: u64, _mw: usize, _sink: u64, _win: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: paged prefill attention not implemented", self.name())
+    }
     /// Whether `rms_norm_rope_qk_rows` and `attn_rows` exist here (`GpuModel::step_batch` needs them).
     fn kv_rows(&self) -> bool { false }
     /// `rms_norm_rope_qk` for `nt` tokens of different sequences: token t is at position `step[2t]` and stores its K

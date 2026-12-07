@@ -917,20 +917,28 @@ impl Arg for f32 { fn put(&self, v: &mut Vec<u8>) { v.extend(self.to_le_bytes())
 
 impl Vk {
     /// As the CUDA one: both kernels run, the step decides which one works, then attn_merge combines the splits (and
-    /// writes out quantized into xq when not null).
-    fn attn(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize, kvt: u64, splits: usize) -> anyhow::Result<()> {
+    /// writes out quantized into xq when not null). `pg`: `Some((page_table, ring_k, ring_v, page_size))` for the paged
+    /// pool ‒ the bases ride the same push constants (zeros when contiguous, so the contiguous codegen is untouched)
+    /// and the PAGED specialization picks the page-resolved loads.
+    fn attn(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize, kvt: u64, splits: usize, pg: Option<(u64, u64, u64, usize)>) -> anyhow::Result<()> {
         ensure!([64, 128, 256, 512].contains(&hd), "attention head_dim {hd} unsupported (64, 128, 256 or 512)");
         let (per, pz) = ((hd / 32) as u32, (nh * splits * (hd + 2)) as u32);  // splits: of attn_decode_gqa
+        let (pt, rkk, rvv, ps) = pg.unwrap_or((0, 0, 0, 0));
+        let pf = usize::from(pg.is_some()) as u32;  // the PAGED specialization's value (id 5); the contiguous spec stops at id 4
         if self.0.llama != 0 {  // one head per workgroup, merged as the attn_decode splits (empty ones weigh 0)
+            ensure!(pg.is_none(), "paged decode attention: llama numerics not implemented");
             self.run("attn_decode_llama", &[0, hd as u32], [nh * nt, ATT_SPLITS_1, 1], &[&q, &kc, &vc, &part, &step, &sel, &(sst as u32), &(nh as u32), &(nkv as u32), &scale, &pz, &(nt as u32), &(win as i32)])?;
             return self.run("attn_merge", &[], [nh, 1, nt], &[&part, &qg, &out, &step, &(hd as u32), &(ATT_SPLITS as u32), &(ATT_SPLITS_1 as u32), &i32::MAX, &0u64, &sink]);
         }
         let g = [8, 4, 2, 1].into_iter().find(|&g| (nh / nkv) % g == 0 && g * hd <= 2048).unwrap();
-        let args: [&dyn Arg; 15] = [&q, &kc, &vc, &part, &step, &sel, &(sst as u32), &(nh as u32), &(nkv as u32), &scale, &gq_min, &pz, &(nt as u32), &(win as i32), &kvt];
+        let args: [&dyn Arg; 19] = [&q, &kc, &vc, &part, &step, &sel, &(sst as u32), &(nh as u32), &(nkv as u32), &scale, &gq_min, &pz, &(nt as u32), &(win as i32), &kvt, &pt, &rkk, &rvv, &(ps as u32)];
         // gq_min i32::MAX or 0 fixes the regime, so the dispatch that would exit at once is skipped.
         let wide = (nt >= 2) as u32;
-        if gq_min != 0 { self.run("attn_decode", &[0, per, 1, 0, wide], [nh * nt, ATT_SPLITS_1, 1], &args)?; }
-        if gq_min != i32::MAX { self.run("attn_decode", &[0, per, g as u32, 1, wide], [nh / g * nt, splits, 1], &args)?; }
+        let sp1: [u32; 6] = [0, per, 1, 0, wide, pf];
+        let sp2: [u32; 6] = [0, per, g as u32, 1, wide, pf];
+        let nsp = if pg.is_some() { 6 } else { 5 };
+        if gq_min != 0 { self.run("attn_decode", &sp1[..nsp], [nh * nt, ATT_SPLITS_1, 1], &args)?; }
+        if gq_min != i32::MAX { self.run("attn_decode", &sp2[..nsp], [nh / g * nt, splits, 1], &args)?; }
         self.run("attn_merge", &[], [nh, 1, nt], &[&part, &qg, &out, &step, &(hd as u32), &(splits as u32), &(ATT_SPLITS_1 as u32), &gq_min, &xq, &sink])
     }
     /// rms_norm with rope and (kc, or kvt with v) the K/V store; see rms_norm.comp.
@@ -1453,7 +1461,7 @@ impl Backend for Vk {
         self.rope_rows(k, hd, kw, ko, hd, nt * nkv, eps, nkv, n_rot, step, base, v, 0, 0, kvt)
     }
     fn attn_rows(&self, q: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, nt: usize, sink: u64, win: usize, kvt: u64, splits: usize) -> anyhow::Result<()> {
-        self.attn(q, 0, 0, qg, out, part, step, nh, nkv, hd, scale, 0, nt, 0, 0, 0, sink, win, kvt, splits)
+        self.attn(q, 0, 0, qg, out, part, step, nh, nkv, hd, scale, 0, nt, 0, 0, 0, sink, win, kvt, splits, None)
     }
     fn argmax_rows(&self, x: u64, n: usize, rows: usize, out: u64) -> anyhow::Result<()> {
         // One workgroup per row reads 1 MB (a 248320-token vocabulary) in ~25 us; 64 per row share it. The partials go
@@ -1723,9 +1731,48 @@ impl Backend for Vk {
                         &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32),
                           &(bq as u32), &(hper as u32), &(hgroups as u32), &(q_off as u32), &sink, &(win as i32)]);
                 }
-                return self.run("attn_prefill_dp", &[0, (hd / 32) as u32], [n.div_ceil(4), nh, 1], &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32), &(q_off as u32), &sink, &(win as i32)]);
+                return self.run("attn_prefill_dp", &[0, (hd / 32) as u32], [n.div_ceil(4), nh, 1], &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32), &(q_off as u32), &sink, &(win as i32), &0u64, &0u64, &0u64, &0u32]);
             }
-            self.run(name, &[], [n.div_ceil(64), nh, 1], &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32), &(q_off as u32), &sink, &(win as i32)])
+            // The paged fields ride the push constants as zeros (the shader's P declares them; PAGED stays off).
+            self.run(name, &[], [n.div_ceil(64), nh, 1], &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32), &(q_off as u32), &sink, &(win as i32), &0u64, &0u64, &0u64, &0u32])
+        };
+        for q_off in (0..t).step_by(per_slice) {
+            run(q_off, per_slice.min(t - q_off))?;
+            if sliced {
+                let mut st = self.0.st();
+                self.0.submit(&mut st, None, false)?;
+            }
+        }
+        Ok(())
+    }
+    /// `attn_prefill_m` over the paged KV pool: as `attn_decode_q_paged`, the query tokens' causal keys resolve
+    /// through the page table (the PAGED specialization of the coop and dp kernels). The sliced submits, the QSA mask,
+    /// sink and window are `attn_prefill_m`'s; the llama-numerics and tiled non-coop kernels are not paged yet.
+    fn attn_prefill_m_paged(&self, q: u64, pool_k: u64, pool_v: u64, ring_k: u64, ring_v: u64, page_table: u64,
+                            qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32,
+                            page_size: usize, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
+        ensure!(self.0.llama == 0, "paged prefill attention: llama numerics not implemented");
+        ensure!(!self.0.dp_tile, "paged prefill attention: the tiled non-coop kernel is not paged yet");
+        if self.0.coop { ensure!([64, 128, 256].contains(&hd), "attention prefill: head_dim {hd} unsupported (64, 128 or 256)"); }
+        if t == 0 { return Ok(()); }
+        // As attn_prefill_m: cut the chunk into query slices so no one job runs past the driver's 10 s timeout.
+        let pos = self.step_pos(step)?;
+        let default = if self.0.coop { 1 << 28 } else { 1 << 25 };
+        let budget = std::env::var("STRATA_VK_ATTN_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(default);
+        let per_slice = if budget == 0 { t } else { (budget / pos.saturating_add(t).max(1)).max(1).min(t) };
+        let sliced = per_slice < t;
+        let run = |q_off: usize, n: usize| -> anyhow::Result<()> {
+            let q = q + (4 * nh * hd) as u64 * q_off as u64;
+            let out = out + (4 * nh * hd) as u64 * q_off as u64;
+            let qg = if qg != 0 { qg + (4 * nh * 2 * hd) as u64 * q_off as u64 } else { 0 };
+            let args: [&dyn Arg; 19] = [&q, &pool_k, &pool_v, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale,
+                &qm, &(mw as u32), &(q_off as u32), &sink, &(win as i32), &page_table, &ring_k, &ring_v, &(page_size as u32)];
+            if self.0.coop {
+                let name = match hd { 64 => "attn_prefill_64", 128 => "attn_prefill_128", _ => "attn_prefill_256" };
+                self.run(name, &[0, 1], [n.div_ceil(64), nh, 1], &args)
+            } else {
+                self.run("attn_prefill_dp", &[0, (hd / 32) as u32, 1], [n.div_ceil(4), nh, 1], &args)
+            }
         };
         for q_off in (0..t).step_by(per_slice) {
             run(q_off, per_slice.min(t - q_off))?;
@@ -1771,14 +1818,33 @@ impl Backend for Vk {
         ensure!((self.0.kv_k_mode == 0 && self.0.kv_v_mode == 0) || (hd % 32 == 0 && n % hd == 0), "quantized KV cache: head_dim {hd} is not a multiple of 32");
         let turbo = self.0.kv_k_mode >= 4 || self.0.kv_v_mode >= 4;
         ensure!(!turbo || hd % 128 == 0, "turbo KV cache: head_dim {hd} is not a multiple of 128");
-        self.run("kv_store", &[], [(n * t).div_ceil(256), 1, 1], &[&k, &v, &kc, &vc, &step, &(n as u32), &((n * t) as u32), &(hd as u32)])
+        // The paged fields ride the push constants as zeros (the shader's P declares them; PAGED stays off).
+        self.run("kv_store", &[], [(n * t).div_ceil(256), 1, 1], &[&k, &v, &kc, &vc, &step, &(n as u32), &((n * t) as u32), &(hd as u32), &0u64, &0u32])
+    }
+    /// `kv_store` into the layer's paged pool: each written token's cell resolves through the page table (written
+    /// pages are resident by `prepare`). The turbo modes' inverse rotation is not in the paged store yet.
+    fn kv_store_paged(&self, k: u64, v: u64, pool_k: u64, pool_v: u64, page_table: u64, n: usize, t: usize, step: u64, hd: usize, page_size: usize) -> anyhow::Result<()> {
+        ensure!((self.0.kv_k_mode == 0 && self.0.kv_v_mode == 0) || (hd % 32 == 0 && n % hd == 0), "quantized KV cache: head_dim {hd} is not a multiple of 32");
+        ensure!(self.0.kv_k_mode < 4 && self.0.kv_v_mode < 4, "paged KV store: the turbo modes are not implemented");
+        self.run("kv_store", &[0, 1], [(n * t).div_ceil(256), 1, 1],
+            &[&k, &v, &pool_k, &pool_v, &step, &(n as u32), &((n * t) as u32), &(hd as u32), &page_table, &(page_size as u32)])
     }
     fn attn_decode_gq(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, sink: u64, win: usize) -> anyhow::Result<()> {
-        self.attn(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, 0, 0, 0, sink, win, 0, ATT_SPLITS)
+        self.attn(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, 0, 0, 0, sink, win, 0, ATT_SPLITS, None)
     }
     fn attn_decode_q(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize) -> anyhow::Result<u64> {
         let xq = if self.0.llama != 0 { 0 } else { xq };
-        self.attn(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, xq, sel, sst, sink, win, 0, ATT_SPLITS)?;
+        self.attn(q, kc, vc, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, xq, sel, sst, sink, win, 0, ATT_SPLITS, None)?;
+        Ok(xq)
+    }
+    /// `attn_decode_q` over the paged KV pool: the layer's pool K/V bases, the ring slot bases and the page table,
+    /// resolved per key position by the PAGED specialization (as `ink_attn_paged` does for Inkling 2).
+    fn attn_decode_q_paged(&self, q: u64, pool_k: u64, pool_v: u64, ring_k: u64, ring_v: u64, page_table: u64,
+                           qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32,
+                           gq_min: i32, nt: usize, page_size: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize) -> anyhow::Result<u64> {
+        ensure!(self.0.llama == 0, "paged decode attention: llama numerics not implemented");
+        self.attn(q, pool_k, pool_v, qg, out, part, step, nh, nkv, hd, scale, gq_min, nt, xq, sel, sst, sink, win, 0, ATT_SPLITS,
+                  Some((page_table, ring_k, ring_v, page_size)))?;
         Ok(xq)
     }
     fn qsa_pool(&self, ik: u64, ring: u64, pool: u64, w: u64, step: u64, t: usize, n_rot: usize, base: f32, eps: f32) -> anyhow::Result<()> {
