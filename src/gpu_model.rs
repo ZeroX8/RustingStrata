@@ -1638,6 +1638,13 @@ impl<'a> GpuModel<'a> {
     /// contiguous `kc`/`vc` stay empty when so.
     pub fn paged_kv(&self) -> bool { self.kvrt.is_some() }
 
+    /// Debug: the QSA mask buffer's first `n` words (comparing selection between two runs).
+    #[doc(hidden)]
+    pub fn qsa_mask_dbg(&self, n: usize) -> Vec<u32> {
+        let b = self.qsa.as_ref().expect("no QSA");
+        self.gpu.get::<u32>(&b.mask, 0, n).unwrap()
+    }
+
 
 
     /// Context size in tokens (per slot).

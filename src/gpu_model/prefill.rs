@@ -750,10 +750,18 @@ impl GpuModel<'_> {
                     g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X)?;
                     g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
                     if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
-                    if !paged {
+                    if paged {
+                        // The store runs before the QSA block below: that block's indexer scratch aliases this
+                        // layer's k/v scratch (region c, free only after the store), so the store must read kk/vv
+                        // first. Its table is fresh: the placement-only table (the written pages' current slots,
+                        // uploaded here); the layer's attention reads the full table re-uploaded after its
+                        // selection streams (below).
+                        let place = self.kvrt.as_ref().unwrap().placement_table(self.pos + t);
+                        self.gpu.put(&place, &self.ptables[pl], 0)?;
+                        g.kv_store_paged(kk, vv, pool_k, pool_v, table, kv, t, step, hd, page_size)?;
+                    } else {
                         g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
                     }
-                    // The paged store runs below, after this layer's streaming coordination (its table is fresh there).
                     // QSA: region c (free after kv_store) holds the raw indexer keys, raw queries and normed queries.
                     let (qm, mw) = match (qsa, &self.qsa) {
                         (Some(a), Some(b)) => {
@@ -778,11 +786,12 @@ impl GpuModel<'_> {
                     let sink_addr = sink.as_ref().map_or(0, |s| s.ptr);
                     let win = c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0);
                     if paged {
-                        // This layer's attended non-resident pages stream into its own ring slot here, its page table
-                        // uploads to its own buffer, and the paged store writes the chunk's cells through it. A QSA row
-                        // attends its selected blocks (the mask read back from the device; every bit set is a dense
-                        // row, cells clamped to the context); rows without a mask yet (or a dense layer) attend every
-                        // cell so far. The window tail and the chunk's own cells always attend.
+                        // This layer's attended non-resident pages stream into its own ring slot here, and its full
+                        // page table (the placement the store ran on, plus this layer's streamed pages) re-uploads to
+                        // its own buffer for the attention below. A QSA row attends its selected blocks (the mask read
+                        // back from the device; every bit set is a dense row, cells clamped to the context); rows
+                        // without a mask yet (or a dense layer) attend every cell so far. The window tail and the
+                        // chunk's own cells always attend.
                         let n_kv = self.pos + t;
                         let mut attended: Vec<usize> = Vec::new();
                         if qm != 0 {
@@ -806,7 +815,6 @@ impl GpuModel<'_> {
                         attended.extend(self.pos..self.pos + t);
                         if win > 0 { attended.extend((n_kv - win)..n_kv); }
                         self.paged_table_for(pl, &attended, n_kv)?;
-                        g.kv_store_paged(kk, vv, pool_k, pool_v, table, kv, t, step, hd, page_size)?;
                         g.attn_prefill_m_paged(at(l.b), pool_k, pool_v, ring_k, ring_v, table, if c.q_gate { at(l.a) } else { 0 },
                             at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), page_size, qm, mw, sink_addr, win)?;
                     } else {

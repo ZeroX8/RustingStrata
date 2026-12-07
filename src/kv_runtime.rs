@@ -123,6 +123,15 @@ impl KvRuntime {
         Ok((victims, reloades))
     }
 
+    /// The placement-only page table: the resident pages' pool slots, every other page absent (`i32::MIN`). What a
+    /// layer's `kv_store` reads before its selection streams anything: the store writes only the ubatch's cells, whose
+    /// pages `place` made resident, so their entries are current slots here (the previous ubatch's table could carry
+    /// stale slots). The layer's attention reads the full table (`layer_table`) uploaded after its selection.
+    pub fn placement_table(&self, n_kv: usize) -> Vec<i32> {
+        let n_pages = (n_kv + self.stream.page_size - 1) / self.stream.page_size;
+        (0..n_pages).map(|p| if self.stream.is_resident(p) { self.stream.slot_of(p) } else { i32::MIN }).collect()
+    }
+
     /// Stage C per-layer coordination: the pages of `attended` (the layer's selected cells, the written cells, the
     /// window tail) that are not resident stream host->device into layer `pl`'s own ring slot at packed indices, and
     /// the page table that layer's attention reads is returned: a resident page's entry is its pool slot (>= 0), one of

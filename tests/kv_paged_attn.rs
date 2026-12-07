@@ -276,7 +276,7 @@ fn kv_paged_q8_hd256_qsa_q_gate_matches_contiguous() {
     sel_host[0] = 5;
     sel_host[1..6].copy_from_slice(&[0, 2, 3, 5, 7]);
     let selb = up(g, &sel_host);
-    let (qc, qp) = (up(g, &vec![0.5f32; nh * hd]), up(g, &vec![0.5f32; nh * hd]));
+    let (qc, _qp) = (up(g, &vec![0.5f32; nh * hd]), up(g, &vec![0.5f32; nh * hd]));
     let step7 = up(g, &[7i32, 0]);
     let part_sz = nt * nh * ATT_SPLITS * (hd + 2);
     for gq_min in [0i32, i32::MAX] {
@@ -304,4 +304,141 @@ fn kv_paged_q8_hd256_qsa_q_gate_matches_contiguous() {
         qgb.addr(), out_p.addr(), step0.addr(), t_pre, nh, nkv, hd, scale, page_size, qmb.addr(), mw, 0, 0).unwrap();
     g.sync().unwrap();
     assert_same("prefill q8 hd 256 qm", &down::<f32>(g, &out_p), &down::<f32>(g, &out_c));
+}
+
+/// The production-scale QSA prefill parity: t 256 query rows at position 768 over a 1024-position context in
+/// 256-cell pages (the production PAGE_SIZE ‒ the small tests used 4), and a mask with bits spread across many
+/// words (mw ~9 ‒ the small tests used 1 word, keys < 128 only). Caches built by the stores (byte parity at scale),
+/// then both prefill kernels over the same values + mask: they must agree bit for bit.
+#[test]
+fn attn_prefill_m_paged_qsa_scale_matches_contiguous() {
+    let _gpu = common::gpu_lock();
+    let vk = match vk_for_q8() {
+        Ok(v) => v,
+        Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
+    };
+    let g: &dyn Backend = &vk;
+
+    let (hd, nh, nkv, page_size, n_pages, pos0, t) = (256usize, 16usize, 2usize, 256usize, 4usize, 768usize, 256usize);
+    let (n_kv, n) = (n_pages * page_size, nkv * hd);                 // 1024 positions, 512 values each
+    let pos_bytes = nkv * (hd + hd / 16);                            // 544 bytes per position
+    let scale = 1.0f32 / (hd as f32).sqrt();
+    let k_host: Vec<f32> = (0..n_kv * n).map(|i| ((i * 2654435761usize) % 4096) as f32 / 64.0 - 32.0).collect();
+    let v_host: Vec<f32> = (0..n_kv * n).map(|i| ((i * 1103515245usize) % 2048) as f32 / 64.0 - 16.0).collect();
+    let (kb, vb, step0) = (up(g, &k_host), up(g, &v_host), up(g, &[0i32]));
+
+    let (kc, vc) = (g.zeros::<u8>(n_kv * pos_bytes).unwrap(), g.zeros::<u8>(n_kv * pos_bytes).unwrap());
+    let (pool_k, pool_v) = (g.zeros::<u8>(n_pages * page_size * pos_bytes).unwrap(), g.zeros::<u8>(n_pages * page_size * pos_bytes).unwrap());
+    let table_store = up(g, &(0..n_pages as i32).collect::<Vec<_>>());
+    g.kv_store(kb.addr(), vb.addr(), kc.addr(), vc.addr(), n, n_kv, step0.addr(), hd).unwrap();
+    g.kv_store_paged(kb.addr(), vb.addr(), pool_k.addr(), pool_v.addr(), table_store.addr(), n, n_kv, step0.addr(), hd, page_size).unwrap();
+    g.sync().unwrap();
+    assert_eq!(down::<u8>(g, &pool_k), down::<u8>(g, &kc), "store byte parity at scale (K)");
+    assert_eq!(down::<u8>(g, &pool_v), down::<u8>(g, &vc), "store byte parity at scale (V)");
+
+    // The mask: row r (position pos0 + r) selects blocks b < 2, every b with b % 11 == r % 7, and its own trailing
+    // block ‒ bits spread across words 0..7 (keys past 128, the word stride the mw-1 tests never touched).
+    let nbs = (pos0 + t) / 4;
+    let mw = (nbs + 1).div_ceil(32);
+    let mut qm_host = vec![0u32; t * mw];
+    for r in 0..t {
+        let nb = (pos0 + r + 1) / 4;
+        for b in 0..nb {
+            if b < 2 || b % 11 == r % 7 || b == nb - 1 { qm_host[r * mw + (b >> 5)] |= 1u32 << (b & 31); }
+        }
+    }
+    let qmb = up(g, &qm_host);
+    let q_host: Vec<f32> = (0..t * nh * hd).map(|i| ((i * 40503usize) % 1024) as f32 / 64.0 - 8.0).collect();
+    let qb = up(g, &q_host);
+    let stepc = up(g, &[pos0 as i32]);
+    let (out_c, out_p) = (g.zeros::<f32>(t * nh * hd).unwrap(), g.zeros::<f32>(t * nh * hd).unwrap());
+    g.attn_prefill_m(qb.addr(), kc.addr(), vc.addr(), 0, out_c.addr(), stepc.addr(), t, nh, nkv, hd, scale, qmb.addr(), mw, 0, 0).unwrap();
+    g.attn_prefill_m_paged(qb.addr(), pool_k.addr(), pool_v.addr(), 0, 0, table_store.addr(), 0, out_p.addr(), stepc.addr(),
+        t, nh, nkv, hd, scale, page_size, qmb.addr(), mw, 0, 0).unwrap();
+    g.sync().unwrap();
+    assert_same("prefill q8 QSA scale", &down::<f32>(g, &out_p), &down::<f32>(g, &out_c));
+    // The same call twice on the same inputs must be bit-identical.
+    let out_c2 = g.zeros::<f32>(t * nh * hd).unwrap();
+    g.attn_prefill_m(qb.addr(), kc.addr(), vc.addr(), 0, out_c2.addr(), stepc.addr(), t, nh, nkv, hd, scale, qmb.addr(), mw, 0, 0).unwrap();
+    g.sync().unwrap();
+    assert_same("prefill q8 QSA scale determinism", &down::<f32>(g, &out_c2), &down::<f32>(g, &out_c));
+}
+
+/// The QSA selection kernels' determinism: the same pool + queries scored and selected twice must land the same
+/// scores and the same masks bit for bit.
+#[test]
+fn qsa_score_select_is_deterministic() {
+    let _gpu = common::gpu_lock();
+    let vk = common::vk_new().unwrap();
+    let g: &dyn Backend = &vk;
+
+    let (t, nbs, top, sst, mw) = (64usize, 256usize, 2usize, 1 + 8 + 4, 9usize);
+    // Deterministic patterns: the queries (rows of QSA_H * QSA_D = 512) and the pooled block keys (rows of 128).
+    let iqn: Vec<f32> = (0..t * 512).map(|i| ((i * 2654435761usize) % 1024) as f32 / 64.0 - 8.0).collect();
+    let pool: Vec<f32> = (0..nbs * 128).map(|i| ((i * 1103515245usize) % 2048) as f32 / 128.0 - 8.0).collect();
+    let (qb, poolb) = (up(g, &iqn), up(g, &pool));
+    let step = up(g, &[0i32]);
+    let scoreb = g.zeros::<f32>(t * nbs).unwrap();
+    let maskb = g.zeros::<u32>(t * mw).unwrap();
+
+    g.qsa_select(qb.addr(), poolb.addr(), scoreb.addr(), 0, maskb.addr(), step.addr(), 0, t, nbs, top, sst, mw).unwrap();
+    g.sync().unwrap();
+    let (score1, mask1) = (down::<f32>(g, &scoreb), down::<u32>(g, &maskb));
+
+    g.put(&vec![0.0f32; t * nbs], &scoreb, 0).unwrap();
+    g.put(&vec![0u32; t * mw], &maskb, 0).unwrap();
+    g.qsa_select(qb.addr(), poolb.addr(), scoreb.addr(), 0, maskb.addr(), step.addr(), 0, t, nbs, top, sst, mw).unwrap();
+    g.sync().unwrap();
+    let (score2, mask2) = (down::<f32>(g, &scoreb), down::<u32>(g, &maskb));
+
+    assert_same("qsa scores determinism", &score2, &score1);
+    assert_eq!(mask2, mask1, "qsa masks differ between two identical selections");
+}
+
+/// The indexer's two upstream kernels' determinism on identical inputs: the indexer GEMMs (hidden rows x the
+/// k_proj/q_proj weights into the raw key/query rows) and `qsa_pool` (the block means, norms and ropes into the
+/// pooled-key rows + the ring carry): two identical runs must land bit-identical outputs.
+#[test]
+fn qsa_indexer_kernels_are_deterministic() {
+    let _gpu = common::gpu_lock();
+    let vk = common::vk_new().unwrap();
+    let g: &dyn Backend = &vk;
+
+    // The GEMM link: t rows of ne hidden values through a [ne, out] weight, twice.
+    let (t, ne, out) = (256usize, 64usize, 128usize);
+    let h: Vec<f32> = (0..t * ne).map(|i| ((i * 2654435761usize) % 512) as f32 / 64.0 - 4.0).collect();
+    let w: Vec<f32> = (0..ne * out).map(|i| ((i * 1103515245usize) % 256) as f32 / 64.0 - 2.0).collect();
+    let hb = up(g, &h);
+    let wt = rusting_strata::backend::GpuTensor::new(rusting_strata::quant::GgmlType::F32, out, ne, up(g, &w));
+    let (y1, y2) = (g.zeros::<f32>(t * out).unwrap(), g.zeros::<f32>(t * out).unwrap());
+    g.gemm_dense(&wt, t, hb.addr(), ne, y1.addr(), out, 0).unwrap();
+    g.gemm_dense(&wt, t, hb.addr(), ne, y2.addr(), out, 0).unwrap();
+    g.sync().unwrap();
+    assert_same("indexer gemm determinism", &down::<f32>(g, &y2), &down::<f32>(g, &y1));
+
+    // The pool link: the same raw keys pooled twice (zero ring, chunk-aligned start): the pool rows + the ring's
+    // stored keys must be bit-identical.
+    let (tp, nbs, n_rot) = (256usize, 64usize, 64usize);
+    let ik: Vec<f32> = (0..tp * 128).map(|i| ((i * 40503usize) % 1024) as f32 / 64.0 - 8.0).collect();
+    let kn: Vec<f32> = (0..128).map(|i| 1.0 + (i % 7) as f32 / 8.0).collect();
+    let (ikb, knb) = (up(g, &ik), up(g, &kn));
+    let (pool1, pool2) = (g.zeros::<f32>(nbs * 128).unwrap(), g.zeros::<f32>(nbs * 128).unwrap());
+    let (ring1, ring2) = (g.zeros::<f32>(32 * 128).unwrap(), g.zeros::<f32>(32 * 128).unwrap());
+    let step = up(g, &[0i32]);
+    g.qsa_pool(ikb.addr(), ring1.addr(), pool1.addr(), knb.addr(), step.addr(), tp, n_rot, 10000.0, 1e-6).unwrap();
+    g.qsa_pool(ikb.addr(), ring2.addr(), pool2.addr(), knb.addr(), step.addr(), tp, n_rot, 10000.0, 1e-6).unwrap();
+    g.sync().unwrap();
+    assert_same("qsa_pool determinism (pool rows)", &down::<f32>(g, &pool2), &down::<f32>(g, &pool1));
+    assert_same("qsa_pool determinism (ring)", &down::<f32>(g, &ring2), &down::<f32>(g, &ring1));
+    // The stress loop: identical dispatch pairs, 100 times (same buffers, ring rewritten each pass), every pair
+    // bit-identical — the kernels have no scheduling-dependent behavior.
+    let mut bad = 0;
+    for i in 0..100 {
+        g.qsa_pool(ikb.addr(), ring1.addr(), pool1.addr(), knb.addr(), step.addr(), tp, n_rot, 10000.0, 1e-6).unwrap();
+        g.qsa_pool(ikb.addr(), ring2.addr(), pool2.addr(), knb.addr(), step.addr(), tp, n_rot, 10000.0, 1e-6).unwrap();
+        g.sync().unwrap();
+        let (a, b) = (down::<f32>(g, &pool1), down::<f32>(g, &pool2));
+        if a != b { bad += 1; if bad == 1 { eprintln!("stress pass {i}: pool differs"); } }
+    }
+    assert_eq!(bad, 0, "qsa_pool diverged between identical dispatches in {bad} of 100 stress passes");
 }
