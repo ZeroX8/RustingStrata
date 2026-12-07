@@ -896,7 +896,11 @@ impl<'a> GpuModel<'a> {
                 paged_kv = false;
                 None
             } else {
-                match crate::kv_runtime::KvRuntime::new(gpu.as_ref(), n_pl, n_slots, 256, page_size, k_row, v_row, n_pages, k_row + v_row) {
+                // The ring slot's pages per layer: room for one ubatch's streamed attended pages. QSA's selection can
+                // scatter across a long context (top_k cells over many pages), so it is tunable (STRATA_KV_RING_PAGES);
+                // each extra page costs page_size * (k_row + v_row) bytes per layer.
+                let n_ring = std::env::var("STRATA_KV_RING_PAGES").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
+                match crate::kv_runtime::KvRuntime::new(gpu.as_ref(), n_pl, n_slots, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row) {
                     Ok(rt) => Some(rt),
                     Err(e) => { crate::say!("gpu_model: paged KV pool not allocated ({e:#}); the contiguous caches are used"); paged_kv = false; None }
                 }
