@@ -269,7 +269,7 @@ fn state_bytes(be: &dyn Backend, c: &Inkling2Config, kw: usize, rows: usize, nt:
 /// The paged KV streaming pool for the full-attention layer-executions, when `--kv-stream` is on
 /// (`STRATA_KV_STREAM`); `None` otherwise (the contiguous `DSlot.k`/`v` caches are used). The pool keeps `n_slots`
 /// resident pages per full-attention layer in VRAM (sized from `--kv-resident-mib`, the K+V of every layer per cell;
-/// 0 = a quarter of the free VRAM) + two ring slots of `n_ring` pages the attended non-resident pages stream through.
+/// 0 = a quarter of the free VRAM) + one ring slot of `n_ring` pages per layer the attended non-resident pages stream through.
 /// `k_row`/`v_row` are the bytes one cell's K (or V) row takes in the active KV format, so the pool is laid out like
 /// `DSlot` (value offset `(pos * nkv + kh) * hd + col`). Step B drives it per layer.
 fn paged_kvrt(be: &dyn Backend, c: &Inkling2Config, max_ctx: usize) -> Option<crate::kv_runtime::KvRuntime> {
@@ -1635,7 +1635,7 @@ impl Device {
                 let pl = self.paged_layer_of(c, il).unwrap();
                 let rt = self.kvrt.as_ref().unwrap();
                 let (pool_k, pool_v) = (rt.pool.layout.pool_k_base[pl], rt.pool.layout.pool_v_base[pl]);
-                let (ring_k, ring_v) = (rt.pool.layout.ring_k_base[pl % 2], rt.pool.layout.ring_v_base[pl % 2]);
+                let (ring_k, ring_v) = (rt.pool.layout.ring_k_base[pl], rt.pool.layout.ring_v_base[pl]);
                 let (table, page_size) = (self.paged_table.as_ref().unwrap().addr(), rt.pool.layout.page_size);
                 be.ink_clip_paged(p.k2, 0, hd, nkv, nt, c.qk_clip, 0.0, 1.0, pool_k, table, pos0, 0.0, 1.0, 0, page_size)?;
                 be.ink_clip_paged(p.v2, 0, hd, nkv, nt, 0.0, c.eps, 1.0, pool_v, table, pos0, 0.0, 1.0, 1, page_size)?;
@@ -2058,7 +2058,7 @@ impl Device {
             let pl = self.paged_layer_of(c, il).unwrap();
             let rt = self.kvrt.as_ref().unwrap();
             let (pool_k, pool_v) = (rt.pool.layout.pool_k_base[pl], rt.pool.layout.pool_v_base[pl]);
-            let (ring_k, ring_v) = (rt.pool.layout.ring_k_base[pl % 2], rt.pool.layout.ring_v_base[pl % 2]);
+            let (ring_k, ring_v) = (rt.pool.layout.ring_k_base[pl], rt.pool.layout.ring_v_base[pl]);
             let (table, page_size) = (self.paged_table.as_ref().unwrap().addr(), rt.pool.layout.page_size);
             let (k_row, v_row) = (rt.pool.layout.k_row, rt.pool.layout.v_row);
             let rows = pos + 1;

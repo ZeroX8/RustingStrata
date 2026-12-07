@@ -462,6 +462,19 @@ impl GpuModel<'_> {
     /// through `Batch::kvt`; the hidden rows are left in the slab, and no position moves.
     fn prefill_chunk(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>) -> anyhow::Result<()> {
         self.dflash_commit_ctx()?;
+        // Paged KV: this chunk's streaming coordination + the page table upload (the Attn layers below read the pool
+        // through it); image/batch rows keep contiguous caches (the runtime is single-sequence). Before the self
+        // borrows below; its sync lands the previous chunk's attention (a ring slot must not refill while it reads).
+        let (pos0, nt0) = (self.pos, toks.len());
+        let kv_prof = std::env::var_os("STRATA_KV_PROF").is_some() && self.kvrt.is_some();
+        let mut stream_ms = 0.0f64;
+        if self.kvrt.is_some() {
+            anyhow::ensure!(rows.is_none(), "paged KV: image/batch-row prefill is not supported yet");
+            let t0 = std::time::Instant::now();
+            self.kv_stream_ubatch(pos0, nt0)?;
+            stream_ms = t0.elapsed().as_secs_f64() * 1e3;
+        }
+        let t_compute = std::time::Instant::now();
         if let Some((_, first)) = &self.pf_mrope {
             if self.pf_mrope_buf.is_none() { self.pf_mrope_buf = Some(self.gpu.zeros::<i32>(8 * self.pf.as_ref().unwrap().chunk)?); }
             self.gpu.put(first, self.pf_mrope_buf.as_ref().unwrap(), 0)?;
@@ -716,6 +729,16 @@ impl GpuModel<'_> {
                 Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, sink } => {
                     let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
                     let qs = if c.q_gate { 2 * hd } else { hd };
+                    // The paged pool's bases + the page table when this layer's KV lives in it (table 0: contiguous).
+                    let (pool_k, pool_v, ring_k, ring_v, table, page_size) = match (self.kvrt.as_ref(), self.kv_pl[il]) {
+                        (Some(rt), Some(pl)) => {
+                            let lay = &rt.pool.layout;
+                            (lay.pool_k_base[pl], lay.pool_v_base[pl], lay.ring_k_base[pl], lay.ring_v_base[pl],
+                             self.paged_table.as_ref().unwrap().addr(), lay.page_size)
+                        }
+                        _ => (0u64, 0u64, 0u64, 0u64, 0u64, 0usize),
+                    };
+                    let paged = table != 0;
                     let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
                     g.gemm_dense(q, t, hm, ne, at(l.a), nh * qs, 0)?;
                     g.rms_norm(at(l.a), qs, qn.ptr, at(l.b), hd, hd, t * nh, eps)?;
@@ -724,7 +747,11 @@ impl GpuModel<'_> {
                     g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X)?;
                     g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
                     if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
-                    g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
+                    if paged {
+                        g.kv_store_paged(kk, vv, pool_k, pool_v, table, kv, t, step, hd, page_size)?;
+                    } else {
+                        g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
+                    }
                     // QSA: region c (free after kv_store) holds the raw indexer keys, raw queries and normed queries.
                     let (qm, mw) = match (qsa, &self.qsa) {
                         (Some(a), Some(b)) => {
@@ -746,18 +773,27 @@ impl GpuModel<'_> {
                         }
                         _ => (0, 0),
                     };
+                    let (kca, vca) = if paged {
+                        (pool_k, pool_v)
+                    } else {
+                        match &self.kv_stage {
+                            Some((sk, sv)) if crate::host_attn::on_host(il) => {
+                                let bytes = (g.kv_words((self.pos + t) * kv) * 2).min(sk.len());
+                                g.dtod(&kc[self.cur], 0, sk, 0, bytes)?;
+                                g.dtod(&vc[self.cur], 0, sv, 0, bytes)?;
+                                (sk.addr(), sv.addr())
+                            }
+                            _ => (kc[self.cur].addr(), vc[self.cur].addr()),
+                        }
+                    };
                     let sink_addr = sink.as_ref().map_or(0, |s| s.ptr);
                     let win = c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0);
-                    let (kca, vca) = match &self.kv_stage {
-                        Some((sk, sv)) if crate::host_attn::on_host(il) => {
-                            let bytes = (g.kv_words((self.pos + t) * kv) * 2).min(sk.len());
-                            g.dtod(&kc[self.cur], 0, sk, 0, bytes)?;
-                            g.dtod(&vc[self.cur], 0, sv, 0, bytes)?;
-                            (sk.addr(), sv.addr())
-                        }
-                        _ => (kc[self.cur].addr(), vc[self.cur].addr()),
-                    };
-                    g.attn_prefill_m(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win)?;
+                    if paged {
+                        g.attn_prefill_m_paged(at(l.b), pool_k, pool_v, ring_k, ring_v, table, if c.q_gate { at(l.a) } else { 0 },
+                            at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), page_size, qm, mw, sink_addr, win)?;
+                    } else {
+                        g.attn_prefill_m(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win)?;
+                    }
                     probe(&mut tr, "q", &pf.slab, at(l.a), nh * qs, t)?;
                     probe(&mut tr, "k", &pf.slab, kk, kv, t)?;
                     probe(&mut tr, "v", &pf.slab, vv, kv, t)?;
@@ -1128,6 +1164,14 @@ impl GpuModel<'_> {
                 }
             }
             g.kick()?;
+        }
+        // Release every paged layer's ring slot (its attention read it above): free for a later chunk's stream_copies.
+        if let Some(rt) = self.kvrt.as_mut() {
+            let n = rt.bus.n_layers();
+            for l in 0..n { rt.release(l); }
+        }
+        if kv_prof {
+            crate::say!("KVPROF chunk at {pos0} +{nt0} tok: stream {stream_ms:.2} ms, layers {:.2} ms", t_compute.elapsed().as_secs_f64() * 1e3);
         }
         if let Some((timer, cpu_time)) = pending_timing {
             self.cpu_frac = adjust_cpu_frac(self.cpu_frac, cpu_time, timer.elapsed()?);

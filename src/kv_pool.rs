@@ -1,5 +1,6 @@
-//! The device-side paged KV pool (Phase 2b): the VRAM-resident pool tensors, the two ring slots that alternate by
-//! layer, and the pinned host store that pages stream between, with the async RAM<->VRAM copies over the backend's
+//! The device-side paged KV pool (Phase 2b): the VRAM-resident pool tensors, one ring slot per layer (the layers
+//! stream the same pages at the same ring indices, so a slot shared between layers would be overwritten), and the
+//! pinned host store that pages stream between, with the async RAM<->VRAM copies over the backend's
 //! copy queue (`Backend::copy_beside`/`htod_side`, `pin_host`). Mirrors the device half of the fork's
 //! `llama_kv_stream` (`achyudh/llama.cpp`, `feature/adaptive-kv-stream-rocm`). The paged HIP attention kernels that
 //! read these buffers land in Phase 2c/3; this module allocates them, addresses them and moves pages between host
@@ -36,9 +37,11 @@ pub struct KvLayout {
     pub pool_k_base: Vec<u64>,
     /// [n_layers] base device address of each layer's V pool tensor.
     pub pool_v_base: Vec<u64>,
-    /// [2] base device address of the two ring slots (a layer uses slot `layer % 2`).
+    /// [n_layers] base device address of each layer's K ring slot (one slot per layer ‒ layers sharing two global
+    /// buffers would overwrite each other's streamed pages, since every KV layer streams the same pages at the same
+    /// ring indices).
     pub ring_k_base: Vec<u64>,
-    /// [2] base device address of the two V ring slots.
+    /// [n_layers] base device address of each layer's V ring slot.
     pub ring_v_base: Vec<u64>,
     /// [n_layers] byte offset of each layer's K pages in the host store.
     pub host_base: Vec<usize>,
@@ -60,8 +63,8 @@ impl KvLayout {
             n_pages,
             pool_k_base: vec![0u64; n_layers],
             pool_v_base: vec![0u64; n_layers],
-            ring_k_base: vec![0u64; 2],
-            ring_v_base: vec![0u64; 2],
+            ring_k_base: vec![0u64; n_layers],
+            ring_v_base: vec![0u64; n_layers],
             host_base: (0..n_layers).map(|l| l * (k_pages + v_pages)).collect::<Vec<_>>(),
         }
     }
@@ -82,10 +85,9 @@ impl KvLayout {
         base + (slot * self.page_size * self.row_size(is_v)) as u64
     }
 
-    /// Device address of `layer`'s ring slot (slot `layer % 2`) at ring page `ring`, K (or V) rows.
+    /// Device address of `layer`'s ring slot at ring page `ring`, K (or V) rows.
     pub fn ring_addr(&self, layer: usize, ring: usize, is_v: bool) -> u64 {
-        let s = layer % 2;
-        let base = if is_v { self.ring_v_base[s] } else { self.ring_k_base[s] };
+        let base = if is_v { self.ring_v_base[layer] } else { self.ring_k_base[layer] };
         base + (ring * self.page_size * self.row_size(is_v)) as u64
     }
 
@@ -117,8 +119,10 @@ pub struct KvPool {
     pub layout: KvLayout,
     pool_k: Vec<Buf>,
     pool_v: Vec<Buf>,
-    /// Two ring slots (a layer uses `layer % 2`).
+    /// One K ring-slot buffer per layer (layers stream the same pages at the same ring indices, so a shared slot
+    /// would overwrite ‒ see `KvPool::new`).
     ring_k: Vec<Buf>,
+    /// One V ring-slot buffer per layer.
     ring_v: Vec<Buf>,
     /// The pinned host store: per layer, K pages then V pages, in page order.
     host: Vec<u8>,
@@ -139,13 +143,16 @@ impl KvPool {
             pool_k.push(bk);
             pool_v.push(bv);
         }
-        let mut ring_k = Vec::with_capacity(2);
-        let mut ring_v = Vec::with_capacity(2);
-        for s in 0..2 {
+        let mut ring_k = Vec::with_capacity(n_layers);
+        let mut ring_v = Vec::with_capacity(n_layers);
+        for l in 0..n_layers {
+            // One ring slot per layer: every KV layer streams the same pages at the same ring indices in a ubatch,
+            // so a layer sharing a slot with another would have its pages overwritten (the bus's per-layer flag
+            // protocol orders one slot, not two layers' worth of bytes).
             let bk = gpu.alloc(n_ring * page_size * k_row)?;
             let bv = gpu.alloc(n_ring * page_size * v_row)?;
-            layout.ring_k_base[s] = bk.addr();
-            layout.ring_v_base[s] = bv.addr();
+            layout.ring_k_base[l] = bk.addr();
+            layout.ring_v_base[l] = bv.addr();
             ring_k.push(bk);
             ring_v.push(bv);
         }
@@ -163,10 +170,10 @@ impl KvPool {
     pub fn pool_k_buf(&self, layer: usize) -> &Buf { &self.pool_k[layer] }
     /// `layer`'s V pool buffer.
     pub fn pool_v_buf(&self, layer: usize) -> &Buf { &self.pool_v[layer] }
-    /// `layer`'s K ring-slot buffer (slot `layer % 2`).
-    pub fn ring_k_buf(&self, layer: usize) -> &Buf { &self.ring_k[layer % 2] }
+    /// `layer`'s K ring-slot buffer (its own slot).
+    pub fn ring_k_buf(&self, layer: usize) -> &Buf { &self.ring_k[layer] }
     /// `layer`'s V ring-slot buffer.
-    pub fn ring_v_buf(&self, layer: usize) -> &Buf { &self.ring_v[layer % 2] }
+    pub fn ring_v_buf(&self, layer: usize) -> &Buf { &self.ring_v[layer] }
 
     /// Stream `jobs` (page, ring) pairs of `layer` into its ring slot on the backend's copy queue, beside the
     /// compute stream: K and V rows of each host-store page to the ring-slot page.
@@ -319,9 +326,9 @@ mod tests {
     }
 
     #[test]
-    fn ring_addr_alternates_by_layer() {
+    fn ring_addr_is_per_layer() {
         let l = fake_layout();
-        // layer 0 uses ring slot 0; layer 1 uses ring slot 1
+        // each layer has its own ring slot: layer 0 at 0x3000_0000, layer 1 at 0x3100_0000 (V likewise)
         assert_eq!(l.ring_addr(0, 0, false), 0x3000_0000);
         assert_eq!(l.ring_addr(0, 3, false), 0x3000_0000 + (3 * 256 * 128) as u64);
         assert_eq!(l.ring_addr(1, 0, false), 0x3100_0000);

@@ -30,7 +30,7 @@ pub struct KvRuntime {
     pub bus: KvBus,
     /// The copier job queue (the ubatches' `(page, ring)` copy jobs, in order).
     pub copier: KvCopier,
-    /// The device pool + the two ring slots + the pinned host store.
+    /// The device pool + the per-layer ring slots + the pinned host store.
     pub pool: KvPool,
 }
 

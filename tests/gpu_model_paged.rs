@@ -1,0 +1,159 @@
+//! gpu_model's paged KV end to end (`--kv-stream`): the same model, prompt and greedy decode under the contiguous and
+//! the paged pool must land on the same tokens ‒ the paged kernels are bit-identical to the contiguous ones over the
+//! same values (tests/kv_paged_attn.rs), so the whole path (paged store, paged attention, and the streaming
+//! coordination: prepare → write-back → reload → stream-ins → page table) must not move the logits.
+//! The model is a small synthetic dense `qwen3` built on disk (the model.rs `sensenova_loop` test's pattern), so the
+//! test needs no external model file: 16 all-attention layers, n_embd 64, 2 query heads of 64 over 1 KV head, ff 128,
+//! vocab 32, deterministic pseudo-random f32 weights. q8 K/V (the paged cache's target mode): a K/V row is
+//! 64*17/16 = 68 bytes, so one layer's K+V page is 2*68*256 = 34816 bytes and the 16 layers' 557056-byte slot fits
+//! STRATA_KV_RESIDENT_MIB=1 exactly once ‒ a single resident pool slot. The context spans two pages (ctx 512, page
+//! 256): the last prefill chunk writes page 1, evicting page 0, whose KV writes back to the host store and streams
+//! back through the ring in the same ubatch; every decode step streams page 0 again. Vulkan only (the paged kernels'
+//! home backend; the CUDA/HIP mirror follows). Serialized around Vk::new like the kv tests.
+mod common;
+use rusting_strata::{backend::Backend, gguf::Gguf, gpu_model::GpuModel, kv_stream::PAGE_SIZE, model::Model, ops};
+
+const N_LAYER: usize = 16;
+const N_EMBD: usize = 64;
+const N_HEAD: usize = 2;
+const N_KV: usize = 1;
+const HD: usize = 64;
+const N_FF: usize = 128;
+const VOCAB: usize = 32;
+const CTX: usize = 512;
+const CHUNK: usize = 64;
+const N_IDS: usize = 300;
+const NSTEP: usize = 6;
+
+/// Build the synthetic dense qwen3 GGUF in `dir` (tensor dims in the ggml order the codebase uses: `[in, out]`,
+/// `token_embd` `[n_embd, vocab]`), deterministic values, F32. Returns the file path.
+fn build_model(dir: &std::path::Path) -> std::path::PathBuf {
+    let mut kvs = Vec::new();
+    let w_s = |b: &mut Vec<u8>, s: &str| { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); };
+    let w_kv = |b: &mut Vec<u8>, k: &str, t: u32, p: &[u8]| { w_s(b, k); b.extend(t.to_le_bytes()); b.extend(p); };
+    let s = |b: &mut Vec<u8>, k: &str, v: &str| { let mut p = Vec::new(); w_s(&mut p, v); w_kv(b, k, 8, &p); };
+    let u = |b: &mut Vec<u8>, k: &str, v: u32| w_kv(b, k, 4, &v.to_le_bytes());
+    s(&mut kvs, "general.architecture", "qwen3");
+    u(&mut kvs, "qwen3.block_count", N_LAYER as u32);
+    u(&mut kvs, "qwen3.embedding_length", N_EMBD as u32);
+    u(&mut kvs, "qwen3.feed_forward_length", N_FF as u32);
+    u(&mut kvs, "qwen3.attention.head_count", N_HEAD as u32);
+    u(&mut kvs, "qwen3.attention.head_count_kv", N_KV as u32);
+    u(&mut kvs, "qwen3.attention.key_length", HD as u32);
+    w_kv(&mut kvs, "qwen3.attention.layer_norm_rms_epsilon", 6, &(1e-6f32).to_le_bytes());
+    let n_kv = 8;  // the entries above
+
+    let mut hdr = Vec::new();
+    let mut body = Vec::new();
+    let mut seed = 1usize;
+    let mut add_t = |name: &str, dims: &[u64], scale: f32| {
+        w_s(&mut hdr, name);
+        hdr.extend((dims.len() as u32).to_le_bytes());
+        for &d in dims { hdr.extend(d.to_le_bytes()); }
+        hdr.extend(0u32.to_le_bytes()); // F32
+        hdr.extend((body.len() as u64).to_le_bytes());
+        let n: usize = dims.iter().product::<u64>() as usize;
+        for i in 0..n {
+            let v = if scale == 0.0 { 1.0f32 } else { (((seed * 31 + i * 17 + 7) % 97) as f32 - 48.0) * scale };
+            body.extend_from_slice(&v.to_le_bytes());
+        }
+        seed += 1;
+        while body.len() % 32 != 0 { body.push(0); }
+    };
+    add_t("token_embd.weight", &[N_EMBD as u64, VOCAB as u64], 0.02);
+    add_t("output_norm.weight", &[N_EMBD as u64], 0.0);
+    add_t("output.weight", &[N_EMBD as u64, VOCAB as u64], 0.02);
+    for il in 0..N_LAYER {
+        add_t(&format!("blk.{il}.attn_norm.weight"), &[N_EMBD as u64], 0.0);
+        add_t(&format!("blk.{il}.post_attention_norm.weight"), &[N_EMBD as u64], 0.0);
+        add_t(&format!("blk.{il}.attn_q_norm.weight"), &[HD as u64], 0.0);
+        add_t(&format!("blk.{il}.attn_k_norm.weight"), &[HD as u64], 0.0);
+        add_t(&format!("blk.{il}.attn_q.weight"), &[N_EMBD as u64, (N_HEAD * HD) as u64], 0.01);
+        add_t(&format!("blk.{il}.attn_k.weight"), &[N_EMBD as u64, (N_KV * HD) as u64], 0.01);
+        add_t(&format!("blk.{il}.attn_v.weight"), &[N_EMBD as u64, (N_KV * HD) as u64], 0.01);
+        add_t(&format!("blk.{il}.attn_output.weight"), &[(N_HEAD * HD) as u64, N_EMBD as u64], 0.01);
+        add_t(&format!("blk.{il}.ffn_gate.weight"), &[N_EMBD as u64, N_FF as u64], 0.01);
+        add_t(&format!("blk.{il}.ffn_up.weight"), &[N_EMBD as u64, N_FF as u64], 0.01);
+        add_t(&format!("blk.{il}.ffn_down.weight"), &[N_FF as u64, N_EMBD as u64], 0.01);
+    }
+    let n_tensors = 3 + N_LAYER * 11;
+    let mut gg = Vec::new();
+    gg.extend(b"GGUF");
+    gg.extend(3u32.to_le_bytes());
+    gg.extend((n_tensors as u64).to_le_bytes());
+    gg.extend((n_kv as u64).to_le_bytes());
+    gg.extend(&kvs);
+    gg.extend(&hdr);
+    while gg.len() % 32 != 0 { gg.push(0); }
+    gg.extend(&body);
+    let p = dir.join("paged_qwen3.gguf");
+    std::fs::write(&p, &gg).unwrap();
+    p
+}
+
+/// One run: load the synthetic model with (or without) the paged pool, chunk-prefill the ids, then greedy-decode
+/// `NSTEP` tokens. The paged run sets the single-slot resident budget. Returns the greedy tokens (the prompt's next +
+/// `NSTEP` decoded) and the last prompt token's logits.
+fn run(p: &std::path::Path, kv_stream: bool) -> anyhow::Result<(Vec<u32>, Vec<f32>)> {
+    unsafe {
+        std::env::set_var("STRATA_KV_K", "q8");
+        std::env::set_var("STRATA_KV_V", "q8");
+        std::env::set_var("STRATA_KV", "q8");
+        std::env::set_var("STRATA_KV_Q8", "1");
+        if kv_stream {
+            std::env::set_var("STRATA_KV_STREAM", "1");
+            // One slot: the 16 layers' K+V slot (557056 bytes) fits 1 MB exactly once, so the context's page 1
+            // evicts page 0 and the eviction write-back + the ring stream-in run for real.
+            std::env::set_var("STRATA_KV_RESIDENT_MIB", "1");
+        } else {
+            std::env::remove_var("STRATA_KV_STREAM");
+            std::env::remove_var("STRATA_KV_RESIDENT_MIB");
+        }
+    }
+    let g = Gguf::open(p)?;
+    let m = Model::load(&g)?;
+    // The ids cycle through the small vocab (they need not be unique); the prompt must span both pages so page 1 is
+    // written (and page 0 evicted + streamed back), and fit the context with the decode steps.
+    let ids: Vec<u32> = (0..N_IDS).map(|i| (i % (VOCAB - 1) + 1) as u32).collect();
+    assert!(ids.len() > PAGE_SIZE, "prompt {} tokens must exceed one page ({PAGE_SIZE})", ids.len());
+    assert!(ids.len() + NSTEP + 2 <= CTX, "prompt {} tokens + {NSTEP} steps exceed ctx {CTX}", ids.len());
+    let vk = common::vk_new()?;
+    let gpu: Box<dyn Backend> = Box::new(vk);
+    let mut gm = GpuModel::load(&m, gpu, CTX, CHUNK, 64 << 20, 0)?;
+    assert_eq!(gm.paged_kv(), kv_stream, "the paged pool should be {} with --kv-stream (gate or sizing)", kv_stream);
+    let pre = gm.prefill(&ids)?;
+    let mut toks = vec![ops::argmax(&pre) as u32];
+    for _ in 0..NSTEP {
+        let lg = gm.step(toks[toks.len() - 1])?;
+        toks.push(ops::argmax(&lg) as u32);
+    }
+    unsafe {
+        std::env::remove_var("STRATA_KV_K");
+        std::env::remove_var("STRATA_KV_V");
+        std::env::remove_var("STRATA_KV");
+        std::env::remove_var("STRATA_KV_Q8");
+        std::env::remove_var("STRATA_KV_STREAM");
+        std::env::remove_var("STRATA_KV_RESIDENT_MIB");
+    }
+    Ok((toks, pre))
+}
+
+#[test]
+fn gpu_model_paged_kv_matches_contiguous() {
+    let _gpu = common::gpu_lock();
+    let dir = std::env::temp_dir().join(format!("strata_paged_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = build_model(&dir);
+    let (toks_c, pre_c) = run(&p, false).unwrap();
+    let (toks_p, pre_p) = run(&p, true).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    // The prompt's logits: the same ops over the same cache bytes (the paged store writes them identically), so they
+    // must match to rounding; the greedy tokens must match exactly.
+    let range = pre_c.iter().fold(f32::MIN, |a, &b| a.max(b)) - pre_c.iter().fold(f32::MAX, |a, &b| a.min(b));
+    let diff = pre_c.iter().zip(&pre_p).fold(0.0f32, |a, (x, y)| a.max((x - y).abs()));
+    eprintln!("last prompt token: argmax {} vs {}, max |dlogit| {diff:.6} (range {range:.2}); tokens {:?}",
+        ops::argmax(&pre_c), ops::argmax(&pre_p), &toks_p);
+    assert!(diff < 1e-4, "last prompt logits differ by {diff} (range {range})");
+    assert_eq!(toks_c, toks_p, "greedy tokens differ between the contiguous and the paged KV");
+}
