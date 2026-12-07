@@ -175,6 +175,70 @@ fn ink_attn_prefill_paged_reads_pool_and_ring_by_page_table() {
     assert!(worst < 1e-3, "paged prefill partials off by {worst}: got {:?}, want {:?}", &got, &want);
 }
 
+/// The Stage C per-layer coordination on Vulkan: `place` makes the written cells' pages resident once (every layer
+/// shares the placement), and each layer's `layer_table` streams its own attended non-resident pages into its own ring
+/// slot at packed indices + returns its page table. Two layers attend the same page: each ring slot must hold its own
+/// layer's host-store bytes (the shared-ring-slot bug this mirrors let same-parity layers overwrite each other), and
+/// the tables carry the resident page's slot, the streamed pages' `-1 - ring`, and `i32::MIN` for the rest.
+#[test]
+fn kv_runtime_layer_table_streams_per_layer() {
+    let _gpu = common::gpu_lock();
+    let vk = match common::vk_new() {
+        Ok(v) => v,
+        Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
+    };
+    let g: &dyn Backend = &vk;
+
+    // 2 KV layers, page_size 4, 3 context pages (12 cells), 2 pool slots, 2 ring pages per layer.
+    let (n_layers, page_size, n_pages, k_row, v_row, n_slots, n_ring) = (2usize, 4usize, 3usize, 68usize, 68usize, 2usize, 2usize);
+    let mut rt = rusting_strata::kv_runtime::KvRuntime::new(g, n_layers, n_slots, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
+
+    // Known per-layer patterns in the host store: layer 0's page 0 is 0xAA, layer 1's page 0 is 0xBB, and layer 0's
+    // page 2 is 0xCC (its V rows double the fill).
+    let (k0, v0) = (vec![0xAAu8; rt.pool.page_bytes(false)], vec![0xAAu8.wrapping_mul(2); rt.pool.page_bytes(true)]);
+    let (k1, v1) = (vec![0xBBu8; rt.pool.page_bytes(false)], vec![0xBBu8.wrapping_mul(2); rt.pool.page_bytes(true)]);
+    let (k2, v2) = (vec![0xCCu8; rt.pool.page_bytes(false)], vec![0x55u8; rt.pool.page_bytes(true)]);
+    rt.pool.write_host(0, false, 0, &k0).unwrap();
+    rt.pool.write_host(0, true, 0, &v0).unwrap();
+    rt.pool.write_host(1, false, 0, &k1).unwrap();
+    rt.pool.write_host(1, true, 0, &v1).unwrap();
+    rt.pool.write_host(0, false, 2, &k2).unwrap();
+    rt.pool.write_host(0, true, 2, &v2).unwrap();
+
+    // Place page 1's cells (4..8) resident: no victims, no reloads (nothing was evicted).
+    let (victims, reloades) = rt.place(&(4..8).collect::<Vec<_>>()).unwrap();
+    assert!(victims.is_empty() && reloades.is_empty(), "a fresh pool places without eviction: {victims:?} {reloades:?}");
+    assert!(rt.stream.is_resident(1));
+
+    // Layer 0 attends page 0 (streams at ring 0), page 1 (resident) and page 2 (streams at ring 1).
+    let t0 = rt.layer_table(g, 0, &[0, 1, 4, 8, 9], 12).unwrap();
+    assert_eq!(t0, vec![-1i32, 0, -2], "layer 0's table: {:?}", t0);
+
+    // Layer 1 attends page 0 (its own ring 0) + resident page 1; page 2 unattended.
+    let t1 = rt.layer_table(g, 1, &[0, 1], 12).unwrap();
+    assert_eq!(t1, vec![-1i32, 0, i32::MIN], "layer 1's table: {:?}", t1);
+
+    // Each layer's ring slot holds its own host-store bytes: layer 0's ring pages 0 and 1 are its 0xAA/0xCC pages,
+    // layer 1's ring page 0 is its 0xBB page (not layer 0's — the overwrite bug), page 1 untouched.
+    let pg = page_size * k_row;
+    let (mut r0p0, mut r0p1, mut r1p0, mut r1p1) = (vec![0u8; pg], vec![0u8; pg], vec![0u8; pg], vec![0u8; pg]);
+    g.dtoh(rt.pool.ring_k_buf(0), 0, &mut r0p0).unwrap();
+    g.dtoh(rt.pool.ring_k_buf(0), pg, &mut r0p1).unwrap();
+    g.dtoh(rt.pool.ring_k_buf(1), 0, &mut r1p0).unwrap();
+    g.dtoh(rt.pool.ring_k_buf(1), pg, &mut r1p1).unwrap();
+    assert_eq!(r0p0, k0, "layer 0's ring page 0 is not its host page 0");
+    assert_eq!(r0p1, k2, "layer 0's ring page 1 is not its host page 2");
+    assert_eq!(r1p0, k1, "layer 1's ring page 0 is not its own host page 0 (overwrite?)");
+    assert!(r1p1.iter().all(|&b| b == 0), "layer 1's ring page 1 was written but nothing streamed there");
+
+    // The V rows landed beside the K rows the same way (each layer's own host V page).
+    let (mut r0v0, mut r1v0) = (vec![0u8; page_size * v_row], vec![0u8; page_size * v_row]);
+    g.dtoh(rt.pool.ring_v_buf(0), 0, &mut r0v0).unwrap();
+    g.dtoh(rt.pool.ring_v_buf(1), 0, &mut r1v0).unwrap();
+    assert_eq!(r0v0, v0, "layer 0's ring V page 0 is not its host V");
+    assert_eq!(r1v0, v1, "layer 1's ring V page 0 is not its own host V");
+}
+
 /// f16 bits to f32, the normal case (the q8 block scales ~0.008..0.016 are normal); enough to dequantize the store's
 /// output host-side. Subnormals and inf/nan are not needed here.
 fn h2f(h: u16) -> f32 {

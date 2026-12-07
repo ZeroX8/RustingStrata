@@ -113,6 +113,48 @@ impl KvRuntime {
         Ok(())
     }
 
+    /// Stage C ubatch placement: make the written cells' pages resident (the one residency every layer shares ‒ its
+    /// pool slots hold the same pages for all layers), with no streaming of its own. Returns the `(page, slot)` victims
+    /// to write back + the `(page, slot)` saved pages to reload; the caller drives `write_back` + `load_page` right
+    /// after (before any layer's stream-in reads the host store). This is `prepare` with the attended set = the written
+    /// set: nothing streams at placement, the layers' selections stream per layer (`layer_table`).
+    pub fn place(&mut self, written: &[usize]) -> anyhow::Result<(Vec<(usize, usize)>, Vec<(usize, usize)>)> {
+        let (victims, reloades, _) = self.prepare(written, written)?;
+        Ok((victims, reloades))
+    }
+
+    /// Stage C per-layer coordination: the pages of `attended` (the layer's selected cells, the written cells, the
+    /// window tail) that are not resident stream host->device into layer `pl`'s own ring slot at packed indices, and
+    /// the page table that layer's attention reads is returned: a resident page's entry is its pool slot (>= 0), one of
+    /// this layer's streamed pages `-1 - ring` (< 0), a page neither `i32::MIN`. The copies queue on the backend's copy
+    /// queue and are joined, so the attention dispatched after this reads landed pages. Errors when more pages need to
+    /// stream than the ring slot holds. `n_kv` sizes the table (pages `[0, n_kv)`). Read-only bookkeeping (the placement
+    /// landed in `place`), so the layer loops call it from `&self`.
+    pub fn layer_table(&self, gpu: &dyn Backend, pl: usize, attended: &[usize], n_kv: usize) -> anyhow::Result<Vec<i32>> {
+        let n_pages = (n_kv + self.stream.page_size - 1) / self.stream.page_size;
+        // The layer's streamed pages at packed ring indices, distinct in first-attended order.
+        let mut ring_of: Vec<i32> = vec![-1; n_pages];
+        let mut jobs: Vec<(usize, usize)> = Vec::new();
+        for &cell in attended {
+            let p = self.stream.page_of(cell);
+            if p < n_pages && !self.stream.is_resident(p) && ring_of[p] < 0 {
+                let idx = jobs.len();
+                ring_of[p] = idx as i32;
+                jobs.push((p, idx));
+            }
+        }
+        anyhow::ensure!(jobs.len() <= self.pool.layout.n_ring,
+            "layer {pl} streams {} pages but its ring slot holds {}: raise --kv-resident-mib or narrow the selection",
+            jobs.len(), self.pool.layout.n_ring);
+        self.pool.stream_in(gpu, pl, &jobs)?;
+        gpu.copy_join()?;
+        let mut table: Vec<i32> = Vec::with_capacity(n_pages);
+        for p in 0..n_pages {
+            table.push(if self.stream.is_resident(p) { self.stream.slot_of(p) } else if ring_of[p] >= 0 { -1 - ring_of[p] } else { i32::MIN });
+        }
+        Ok(table)
+    }
+
     /// The page table the paged kernels read: one I32 per page in `[0, n_kv)`. A resident page's entry is its pool slot
     /// (>= 0); a streamed page's is `-1 - ring` (< 0); a page that is neither (not attended, not resident) is
     /// `i32::MIN`. The same table serves every layer (the fork's `set_input_pages` copies it across layers).

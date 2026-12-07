@@ -462,9 +462,11 @@ impl GpuModel<'_> {
     /// through `Batch::kvt`; the hidden rows are left in the slab, and no position moves.
     fn prefill_chunk(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>) -> anyhow::Result<()> {
         self.dflash_commit_ctx()?;
-        // Paged KV: this chunk's streaming coordination + the page table upload (the Attn layers below read the pool
-        // through it); image/batch rows keep contiguous caches (the runtime is single-sequence). Before the self
-        // borrows below; its sync lands the previous chunk's attention (a ring slot must not refill while it reads).
+        // Paged KV: this chunk's placement (the written cells' pages resident for every layer, victims written back,
+        // saved pages reloaded); each Attn layer's attended pages stream + its table uploads in its branch below
+        // (a QSA layer's selection is not known until its turn). Image/batch rows keep contiguous caches (the runtime
+        // is single-sequence). Before the self borrows below; its sync lands the previous chunk's attention (a ring
+        // slot must not refill while it reads).
         let (pos0, nt0) = (self.pos, toks.len());
         let kv_prof = std::env::var_os("STRATA_KV_PROF").is_some() && self.kvrt.is_some();
         let mut stream_ms = 0.0f64;
@@ -729,12 +731,13 @@ impl GpuModel<'_> {
                 Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, sink } => {
                     let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
                     let qs = if c.q_gate { 2 * hd } else { hd };
-                    // The paged pool's bases + the page table when this layer's KV lives in it (table 0: contiguous).
+                    // The paged pool's bases + this layer's page table when its KV lives in it (table 0: contiguous).
+                    let pl = self.kv_pl[il].unwrap_or(0);
                     let (pool_k, pool_v, ring_k, ring_v, table, page_size) = match (self.kvrt.as_ref(), self.kv_pl[il]) {
                         (Some(rt), Some(pl)) => {
                             let lay = &rt.pool.layout;
                             (lay.pool_k_base[pl], lay.pool_v_base[pl], lay.ring_k_base[pl], lay.ring_v_base[pl],
-                             self.paged_table.as_ref().unwrap().addr(), lay.page_size)
+                             self.ptables[pl].addr(), lay.page_size)
                         }
                         _ => (0u64, 0u64, 0u64, 0u64, 0u64, 0usize),
                     };
@@ -747,11 +750,10 @@ impl GpuModel<'_> {
                     g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X)?;
                     g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
                     if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
-                    if paged {
-                        g.kv_store_paged(kk, vv, pool_k, pool_v, table, kv, t, step, hd, page_size)?;
-                    } else {
+                    if !paged {
                         g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
                     }
+                    // The paged store runs below, after this layer's streaming coordination (its table is fresh there).
                     // QSA: region c (free after kv_store) holds the raw indexer keys, raw queries and normed queries.
                     let (qm, mw) = match (qsa, &self.qsa) {
                         (Some(a), Some(b)) => {
@@ -773,10 +775,42 @@ impl GpuModel<'_> {
                         }
                         _ => (0, 0),
                     };
-                    let (kca, vca) = if paged {
-                        (pool_k, pool_v)
+                    let sink_addr = sink.as_ref().map_or(0, |s| s.ptr);
+                    let win = c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0);
+                    if paged {
+                        // This layer's attended non-resident pages stream into its own ring slot here, its page table
+                        // uploads to its own buffer, and the paged store writes the chunk's cells through it. A QSA row
+                        // attends its selected blocks (the mask read back from the device; every bit set is a dense
+                        // row, cells clamped to the context); rows without a mask yet (or a dense layer) attend every
+                        // cell so far. The window tail and the chunk's own cells always attend.
+                        let n_kv = self.pos + t;
+                        let mut attended: Vec<usize> = Vec::new();
+                        if qm != 0 {
+                            let b = self.qsa.as_ref().unwrap();
+                            let mut raw = vec![0u8; 4 * t * mw];
+                            self.gpu.dtoh(&b.mask, 0, &mut raw)?;
+                            for r in 0..t {
+                                for w in 0..mw {
+                                    let at = 4 * (r * mw + w);
+                                    let mut word = u32::from_le_bytes(raw[at..at + 4].try_into().unwrap());
+                                    while word != 0 {
+                                        let blk = w * 32 + word.trailing_zeros() as usize;
+                                        word &= word - 1;
+                                        attended.extend((4 * blk..(4 * blk + 4).min(n_kv)).map(|c| c as usize));
+                                    }
+                                }
+                            }
+                        } else {
+                            attended.extend(0..n_kv);
+                        }
+                        attended.extend(self.pos..self.pos + t);
+                        if win > 0 { attended.extend((n_kv - win)..n_kv); }
+                        self.paged_table_for(pl, &attended, n_kv)?;
+                        g.kv_store_paged(kk, vv, pool_k, pool_v, table, kv, t, step, hd, page_size)?;
+                        g.attn_prefill_m_paged(at(l.b), pool_k, pool_v, ring_k, ring_v, table, if c.q_gate { at(l.a) } else { 0 },
+                            at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), page_size, qm, mw, sink_addr, win)?;
                     } else {
-                        match &self.kv_stage {
+                        let (kca, vca) = match &self.kv_stage {
                             Some((sk, sv)) if crate::host_attn::on_host(il) => {
                                 let bytes = (g.kv_words((self.pos + t) * kv) * 2).min(sk.len());
                                 g.dtod(&kc[self.cur], 0, sk, 0, bytes)?;
@@ -784,14 +818,7 @@ impl GpuModel<'_> {
                                 (sk.addr(), sv.addr())
                             }
                             _ => (kc[self.cur].addr(), vc[self.cur].addr()),
-                        }
-                    };
-                    let sink_addr = sink.as_ref().map_or(0, |s| s.ptr);
-                    let win = c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0);
-                    if paged {
-                        g.attn_prefill_m_paged(at(l.b), pool_k, pool_v, ring_k, ring_v, table, if c.q_gate { at(l.a) } else { 0 },
-                            at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), page_size, qm, mw, sink_addr, win)?;
-                    } else {
+                        };
                         g.attn_prefill_m(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win)?;
                     }
                     probe(&mut tr, "q", &pf.slab, at(l.a), nh * qs, t)?;
@@ -1164,11 +1191,6 @@ impl GpuModel<'_> {
                 }
             }
             g.kick()?;
-        }
-        // Release every paged layer's ring slot (its attention read it above): free for a later chunk's stream_copies.
-        if let Some(rt) = self.kvrt.as_mut() {
-            let n = rt.bus.n_layers();
-            for l in 0..n { rt.release(l); }
         }
         if kv_prof {
             crate::say!("KVPROF chunk at {pos0} +{nt0} tok: stream {stream_ms:.2} ms, layers {:.2} ms", t_compute.elapsed().as_secs_f64() * 1e3);
