@@ -885,8 +885,7 @@ impl<'a> GpuModel<'a> {
             let page_size = crate::kv_stream::PAGE_SIZE;
             let n_pages = ctx.div_ceil(page_size);
             // The resident budget: STRATA_KV_RESIDENT_MIB (--kv-resident-mib), or a quarter of the VRAM the weights
-            // and the margin leave (as inkling2's paged pool). Each layer's ring slot holds 256 pages: room for a
-            // decode ubatch's (a page or two) + a prefill chunk's streamed attended pages.
+            // and the margin leave (as inkling2's paged pool).
             let mib = std::env::var("STRATA_KV_RESIDENT_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
             let free_w = free0.saturating_sub(part_weight_bytes(m, range.clone(), last) + vram_margin);
             let resident = if mib > 0 { mib * (1 << 20) } else { free_w / 4 };
@@ -897,9 +896,10 @@ impl<'a> GpuModel<'a> {
                 None
             } else {
                 // The ring slot's pages per layer: room for one ubatch's streamed attended pages. QSA's selection can
-                // scatter across a long context (top_k cells over many pages), so it is tunable (STRATA_KV_RING_PAGES);
-                // each extra page costs page_size * (k_row + v_row) bytes per layer.
-                let n_ring = std::env::var("STRATA_KV_RING_PAGES").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
+                // scatter across a long context (a 4K chunk's union spans up to every page it has reached — 272 at
+                // 90K tokens — so the slot defaults to the whole context), tunable (STRATA_KV_RING_PAGES); each extra
+                // page costs page_size * (k_row + v_row) bytes per layer. The 4096 cap is a full 1M-token context.
+                let n_ring = std::env::var("STRATA_KV_RING_PAGES").ok().and_then(|v| v.parse().ok()).unwrap_or(n_pages.min(4096));
                 match crate::kv_runtime::KvRuntime::new(gpu.as_ref(), n_pl, n_slots, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row) {
                     Ok(rt) => Some(rt),
                     Err(e) => { crate::say!("gpu_model: paged KV pool not allocated ({e:#}); the contiguous caches are used"); paged_kv = false; None }
