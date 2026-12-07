@@ -4887,7 +4887,11 @@ __device__ __forceinline__ const u16* paged_kv_row(const u16* pool, const u16* r
     int page = logical / page_size;
     int within = logical % page_size;
     int slot = table[page];
-    int phys = (slot >= 0 ? slot : -1 - slot) * page_size + within;
+    // An absent page is marked with the int minimum (i32::MIN on the host) + must not be attended. Guard it so a stray
+    // entry cannot overflow `-1 - slot` (signed-overflow UB) or compute a wild pointer: `slot < -2147483647` is exactly
+    // that marker (the only int below it), clamped to page 0, which is in bounds.
+    int slot_page = slot >= 0 ? slot : (slot < -2147483647 ? 0 : -1 - slot);
+    int phys = slot_page * page_size + within;
     const unsigned char* base = (const unsigned char*)(slot >= 0 ? pool : ring);
     return (const u16*)(base + ((size_t)phys * nkv + kh) * (size_t)row_bytes);
 }

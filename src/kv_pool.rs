@@ -150,8 +150,12 @@ impl KvPool {
             ring_v.push(bv);
         }
         let host = vec![0u8; layout.host_bytes()];
-        // Best-effort pin the host store so the stream-in copies are DMAs from it (not a host copy through the ring).
-        let _ = gpu.pin_host(&host);
+        // Best-effort pin the host store so the stream-in copies are DMAs from it (not a host copy through the ring). A
+        // failure is not fatal ‒ the copies still work, just through the ring ‒ but the user should know the stream-ins
+        // are not pinned DMAs (e.g. a `ulimit -l` memory-lock limit prevented it).
+        if let Err(e) = gpu.pin_host(&host) {
+            crate::say!("kv_pool: the host store is not pinned ({e:#}); the paged KV stream-ins copy through the ring, slower");
+        }
         Ok(KvPool { layout, pool_k, pool_v, ring_k, ring_v, host })
     }
 
@@ -173,6 +177,12 @@ impl KvPool {
     /// needs. The ring-slot memory itself stays alive through `KvPool`'s stored `ring_k`/`ring_v` buffers (the ones
     /// `gpu.alloc` returned, with their real owners); this view is a transient carrier for the call, and the async
     /// `memcpy_async` captures the raw pointer at queue time. The same pattern inkling2's `Pool::upload_on` uses.
+    ///
+    /// The queued DMAs run on the backend's copy queue, so they must be joined (`Backend::copy_join`, as
+    /// `KvRuntime::stream_copies` does right after queueing a ubatch's copies) before this pool ‒ + its host store +
+    /// ring buffers ‒ is dropped, else a still-in-flight DMA would read or write freed memory. The driver joins each
+    /// ubatch's copies before it returns, so none is in flight between ubatches or when the pool drops; a caller that
+    /// queues copies itself must join them before the pool's lifetime ends.
     pub fn stream_in(&self, gpu: &dyn Backend, layer: usize, jobs: &[(usize, usize)]) -> anyhow::Result<()> {
         let plan = self.layout.stream_plan(layer, jobs);
         let host = &self.host;
@@ -231,6 +241,28 @@ impl KvPool {
                     let at = self.layout.host_off(l, is_v, page);
                     let src: &Buf = if is_v { &self.pool_v[l] } else { &self.pool_k[l] };
                     gpu.dtoh(src, off, &mut self.host[at..at + bytes])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Load the `(page, slot)` pairs the host store holds back into their pool slots (the counterpart of `write_back`,
+    /// in the re-promotion direction): a page that was evicted after a write + is re-assigned a pool slot gets its K/V
+    /// copied host -> device pool, restoring the cells this ubatch does not rewrite (else they hold the previous
+    /// occupant's stale rows). The synchronous `htod` lands them before the caller's attention writes the new cells.
+    /// Call after `write_back` (so any victim evicted this ubatch is safely in the host store before its slot is
+    /// reused) + before the paged attention.
+    pub fn load_page(&self, gpu: &dyn Backend, reloads: &[(usize, usize)]) -> anyhow::Result<()> {
+        let n_layers = self.layout.n_layers;
+        for &(page, slot) in reloads {
+            for l in 0..n_layers {
+                for is_v in [false, true] {
+                    let off = slot * self.layout.page_size * self.layout.row_size(is_v);
+                    let bytes = self.page_bytes(is_v);
+                    let at = self.layout.host_off(l, is_v, page);
+                    let dst: &Buf = if is_v { &self.pool_v[l] } else { &self.pool_k[l] };
+                    gpu.htod(&self.host[at..at + bytes], dst, off)?;
                 }
             }
         }

@@ -983,10 +983,14 @@ impl Device {
             let be = &*d.parts[0].be;
             let (table, n_pages) = {
                 let rt = self.kvrt.as_mut().unwrap();
-                let (victims, _) = rt.prepare(&written, &attended).expect("inkling2 paged decode prepare");
+                let (victims, reloades, _) = rt.prepare(&written, &attended).expect("inkling2 paged decode prepare");
                 // Write back the evicted victims' KV pool->host before the stream-ins read the host store: a page both
                 // evicted + attended this ubatch would otherwise stream zeroed bytes into its ring slot.
                 rt.write_back(be, &victims).expect("inkling2 paged decode write-back");
+                // Load the re-promoted saved pages' KV host->pool, restoring the cells this step does not rewrite
+                // (else they hold the previous occupant's stale rows). After the write-back, so a victim evicted this
+                // step is safely in the host store before its slot is reused by a reload.
+                rt.load_page(be, &reloades).expect("inkling2 paged decode load");
                 rt.stream_copies(be).expect("inkling2 paged decode stream");
                 (rt.page_table(pos + 1), rt.pool.layout.n_pages)
             };
@@ -1242,10 +1246,14 @@ impl Device {
             let be = &*d.parts[0].be;
             let (table, n_pages) = {
                 let rt = self.kvrt.as_mut().unwrap();
-                let (victims, _) = rt.prepare(&written, &attended)?;
+                let (victims, reloades, _) = rt.prepare(&written, &attended)?;
                 // Write back the evicted victims' KV pool->host before the stream-ins read the host store (a page both
                 // evicted + attended this ubatch would otherwise stream zeroed bytes into its ring slot).
                 rt.write_back(be, &victims)?;
+                // Load the re-promoted saved pages' KV host->pool, restoring the cells this chunk does not rewrite
+                // (else they hold the previous occupant's stale rows). After the write-back, so a victim evicted this
+                // chunk is safely in the host store before its slot is reused by a reload.
+                rt.load_page(be, &reloades)?;
                 rt.stream_copies(be)?;
                 (rt.page_table(pos0 + nt), rt.pool.layout.n_pages)
             };

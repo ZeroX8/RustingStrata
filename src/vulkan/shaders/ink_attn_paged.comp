@@ -20,7 +20,10 @@ shared float acc[128];
 void paged_phys(U16 pool, U16 ring, uint i, out uint phys, out U16 base) {
     uint page = i / p.page_size, within = i % p.page_size;
     int slot = p.page_table.v[page];
-    uint slot_page = slot >= 0 ? uint(slot) : uint(-1 - slot);
+    // An absent page is marked with the int minimum (i32::MIN on the host) + must not be attended. Guard it so a stray
+    // entry cannot overflow `-1 - slot` or compute a wild pointer: `slot < -2147483647` is exactly that marker, clamped
+    // to page 0, which is in bounds.
+    uint slot_page = slot >= 0 ? uint(slot) : (slot < -2147483647 ? 0u : uint(-1 - slot));
     phys = slot_page * p.page_size + within;
     base = slot >= 0 ? pool : ring;
 }

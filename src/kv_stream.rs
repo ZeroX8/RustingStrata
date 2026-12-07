@@ -130,10 +130,14 @@ impl KvStream {
     /// Make every page that `written` cells touch resident. Free slots are filled; when none is free, the LRU
     /// victim (the resident page least recently touched, never one written this ubatch) is evicted to make room.
     /// Returns the `(page, slot)` pairs evicted to make room, in eviction order ‒ the slot the page held before it
-    /// left, so the write-back of its K/V to the host store can find it before a written page overwrites the slot.
-    pub fn prepare(&mut self, written: &[usize]) -> Vec<(usize, usize)> {
+    /// left, so the write-back of its K/V to the host store can find it before a written page overwrites the slot ‒
+    /// + the `(page, slot)` pairs newly placed that the host store already holds (`saved` before this placement):
+    /// those re-promoted pages need their prior K/V loaded back into the slot (host -> pool), else the cells this
+    /// ubatch does not rewrite would hold the previous occupant's stale rows. Captured before `assign` clears `saved`.
+    pub fn prepare(&mut self, written: &[usize]) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
         self.tick += 1;
         let mut victims: Vec<(usize, usize)> = Vec::new();
+        let mut reloades: Vec<(usize, usize)> = Vec::new();
         // Distinct pages touched, in first-touch order.
         let mut touched: Vec<usize> = Vec::new();
         for &cell in written {
@@ -170,7 +174,13 @@ impl KvStream {
                 }
             }
             match slot {
-                Some(s) => self.assign(page, s),
+                Some(s) => {
+                    // A page the host store already holds (saved: evicted after a write) that is re-promoted into a
+                    // pool slot needs its prior K/V loaded back (host -> slot); capture it before `assign` clears
+                    // `saved`. A first-time page is not saved, so its cells are written fresh, no load needed.
+                    if self.is_saved(page) { reloades.push((page, s)); }
+                    self.assign(page, s);
+                }
                 None => {} // could not place; leave it out
             }
         }
@@ -179,7 +189,7 @@ impl KvStream {
         // ubatch ‒ it would evict clean later + skip its write-back, losing its KV. Marking here marks every written
         // page dirty, whether it was already resident or just placed.
         for &page in touched.iter() { self.dirty[page] = 1; }
-        victims
+        (victims, reloades)
     }
 
     /// Runs of the resident pages in `[0, n_kv)`: each run is a span of consecutive logical pages held by
@@ -236,7 +246,7 @@ mod tests {
         let mut kv = KvStream::new(PAGE_SIZE, 4, 2, 0, 128);
         assert!(!kv.is_resident(0));
         // place page 0 in slot 0 by hand through prepare (one written cell in page 0)
-        let victims = kv.prepare(&[0]);
+        let (victims, _) = kv.prepare(&[0]);
         assert!(victims.is_empty());
         assert!(kv.is_resident(0));
         let row0 = kv.row(0);
@@ -255,7 +265,7 @@ mod tests {
         assert!(kv.is_resident(1));
         // page 0 was touched in tick 1, page 1 in tick 2; touching page 0 again makes page 1 the LRU victim
         kv.prepare(&[0]);
-        let victims = kv.prepare(&[2 * PAGE_SIZE]); // page 2 needs a slot; page 1 is LRU
+        let (victims, _) = kv.prepare(&[2 * PAGE_SIZE]); // page 2 needs a slot; page 1 is LRU
         assert_eq!(victims.len(), 1);
         assert_eq!(victims[0].0, 1);
         assert!(!kv.is_resident(1));
@@ -269,7 +279,7 @@ mod tests {
         kv.prepare(&[0]);
         kv.prepare(&[PAGE_SIZE]);
         // write pages 0 and 2 together: only 2 slots, but page 0 must not be evicted for page 2
-        let victims = kv.prepare(&[0, 2 * PAGE_SIZE]);
+        let (victims, _) = kv.prepare(&[0, 2 * PAGE_SIZE]);
         // page 0 was resident; page 2 needs a slot; the only non-written resident is page 1, so page 1 goes
         assert_eq!(victims.len(), 1);
         assert_eq!(victims[0].0, 1);
@@ -308,7 +318,7 @@ mod tests {
         kv.prepare(&[PAGE_SIZE]);
         kv.prepare(&[2 * PAGE_SIZE]);
         kv.prepare(&[3 * PAGE_SIZE]);
-        let victims = kv.prepare(&[4 * PAGE_SIZE]);
+        let (victims, _) = kv.prepare(&[4 * PAGE_SIZE]);
         assert_eq!(victims.len(), 1);
         assert_eq!(victims[0].0, 0);       // page 0 was the LRU victim
         assert!(!kv.is_resident(0));     // and is now evicted, leaving a gap at page 0
@@ -344,10 +354,30 @@ mod tests {
         let mut kv = KvStream::new(PAGE_SIZE, 2, 1, 0, 128);
         kv.prepare(&[0]);
         assert!(kv.dirty[0] != 0, "a page written + newly placed this ubatch must be dirty (assign must not clear it)");
-        let victims = kv.prepare(&[PAGE_SIZE]); // page 1 needs the slot -> evicts page 0 (the LRU victim)
+        let (victims, _) = kv.prepare(&[PAGE_SIZE]); // page 1 needs the slot -> evicts page 0 (the LRU victim)
         assert_eq!(victims.len(), 1);
         assert_eq!(victims[0].0, 0);
         assert!(kv.saved[0] != 0, "evicting a dirty page marks it saved, so its write-back is queued");
         assert!(kv.is_saved(0));
+    }
+
+    #[test]
+    fn re_promoted_saved_page_is_a_reload() {
+        // A page evicted after a write (saved) + re-promoted into a pool slot is returned as a reload, so its prior K/V
+        // is loaded back from the host store (else the cells a ubatch does not rewrite would hold the previous
+        // occupant's stale rows). 2 pages, 1 slot: write page 0, write page 1 (evicts page 0, saving it), write page 0
+        // again (re-promoted -> a reload).
+        let mut kv = KvStream::new(PAGE_SIZE, 2, 1, 0, 128);
+        let (victims0, reloads0) = kv.prepare(&[0]);           // page 0 -> slot 0
+        assert!(victims0.is_empty());
+        assert!(reloads0.is_empty(), "page 0 is first-time: not a reload");
+        let (victims1, reloads1) = kv.prepare(&[PAGE_SIZE]);   // page 1 evicts page 0 (dirty -> saved)
+        assert_eq!(victims1.len(), 1);
+        assert!(reloads1.is_empty(), "the evicted page is a victim, not a reload");
+        assert!(kv.is_saved(0), "evicted page 0 is saved");
+        let (victims2, reloads2) = kv.prepare(&[0]);           // page 0 re-promoted -> a reload
+        assert_eq!(reloads2.len(), 1);
+        assert_eq!(reloads2[0].0, 0, "the re-promoted saved page is the reload");
+        assert!(!kv.is_saved(0), "assign cleared saved after capturing the reload");
     }
 }

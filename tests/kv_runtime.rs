@@ -54,7 +54,7 @@ fn kv_runtime_streams_pages_and_paged_prefill_reads_them() {
     // page 0 in a free pool slot + finds page 1 non-resident (it streams) + assigns its ring index + queues the job.
     let written: Vec<usize> = (0..page_size).collect();             // page 0's cells 0..page_size
     let attended: Vec<usize> = (0..n_kv).collect();                 // the whole context
-    let (victims, streamed) = rt.prepare(&written, &attended).unwrap();
+    let (victims, _, streamed) = rt.prepare(&written, &attended).unwrap();
     assert!(victims.is_empty(), "no page should be evicted with 2 slots and 1 written page");
     assert!(streamed, "page 1 is not resident, so it streams");
     assert_eq!(rt.synced(), true);
@@ -163,7 +163,7 @@ fn kv_writeback_evicted_page_streams_back_with_its_values() {
     // slot). Then fill the pool slot (K and V) with page_0's pattern, where the write-back will read it from.
     let written0: Vec<usize> = (0..page_size).collect();
     let attended0: Vec<usize> = (0..page_size).collect();
-    let (victims0, _) = rt.prepare(&written0, &attended0).unwrap();
+    let (victims0, _, _) = rt.prepare(&written0, &attended0).unwrap();
     assert!(victims0.is_empty(), "one written page + one slot: nothing evicted");
     let slot = rt.stream.slot_of(0);
     assert!(slot >= 0, "page 0 resident after ub 1");
@@ -179,7 +179,7 @@ fn kv_writeback_evicted_page_streams_back_with_its_values() {
     // the slot still holds page_0's rows for the write-back to read.
     let written1: Vec<usize> = (page_size..n_kv).collect();   // page 1's cells
     let attended1: Vec<usize> = (0..n_kv).collect();          // pages 0 + 1
-    let (victims1, streamed1) = rt.prepare(&written1, &attended1).unwrap();
+    let (victims1, _, streamed1) = rt.prepare(&written1, &attended1).unwrap();
     assert_eq!(victims1.len(), 1);
     assert_eq!(victims1[0].0, 0, "page 0 is the evicted victim");
     assert_eq!(victims1[0].1, slot, "from the single pool slot");
@@ -207,6 +207,103 @@ fn kv_writeback_evicted_page_streams_back_with_its_values() {
     let mut host_k: Vec<u8> = vec![0u8; page_size * k_row];
     rt.pool.read_host(0, false, 0, &mut host_k).unwrap();
     assert_eq!(host_k, page_0, "the host store holds page 0's write-back");
+
+    rt.release(0);
+}
+
+#[test]
+fn kv_reload_evicted_page_keeps_its_cells_on_repromote() {
+    // The re-promotion load ‒ the counterpart of the eviction write-back ‒ on a single-slot context: page 0's cell 0 is
+    // written, page 0 is evicted (its KV written back to the host store), + a later ubatch writes page 0's cell 1, which
+    // re-promotes page 0 into a pool slot. Without the load, the slot's cells the ubatch does not rewrite (cell 0) hold
+    // the previous occupant's stale rows; with it, `load_page` restores them from the host store, so cell 0's original
+    // value survives alongside the new cell 1. The slot is first filled with a distinct stale pattern so the reload's
+    // effect is observable (a stale row that happened to equel the restored one would not detect its absence). Small
+    // buffers, q8 K / q8 V, serialized around Vk::new like the tests above.
+    let _gpu = common::gpu_lock();
+    unsafe { std::env::set_var("STRATA_KV_K", "q8"); std::env::set_var("STRATA_KV_V", "q8"); }
+    let vk = match common::vk_new() {
+        Ok(v) => v,
+        Err(e) => { eprintln!("SKIP: no Vulkan device: {e:#}"); return; }
+    };
+    unsafe { std::env::remove_var("STRATA_KV_K"); std::env::remove_var("STRATA_KV_V"); }
+    let g: &dyn Backend = &vk;
+
+    // One layer, a single pool slot (so writing a second page evicts the first), a 4-page ring slot, page_size 4, hd 64,
+    // a 2-page (8-cell) context.
+    let (n_layers, n_slots, n_ring, page_size, n_pages, hd) = (1usize, 1usize, 4usize, 4usize, 2usize, 64usize);
+    let k_row = hd + hd / 16;   // q8 row: hd i8 + hd/32 f16 scales = 68 bytes at hd 64
+    let v_row = k_row;
+    let n_kv = n_pages * page_size;   // 8
+
+    // Distinct per-cell patterns: q8 rows that decode to 1.0 (cell 0), 2.0 (cell 1), 3.0 (the stale occupant).
+    let mut row_1: Vec<u8> = vec![1u8; hd];
+    let mut row_2: Vec<u8> = vec![2u8; hd];
+    let mut row_3: Vec<u8> = vec![3u8; hd];
+    for _ in 0..hd / 32 {
+        row_1.push(0x00); row_1.push(0x3C);
+        row_2.push(0x00); row_2.push(0x3C);
+        row_3.push(0x00); row_3.push(0x3C);
+    }
+    assert_eq!(row_1.len(), k_row);
+    let page_3: Vec<u8> = (0..page_size).flat_map(|_| row_3.iter().map(|x| *x)).collect();   // the stale occupant's page
+
+    let mut rt = KvRuntime::new(g, n_layers, n_slots, n_ring, page_size, k_row, v_row, n_pages, k_row + v_row).unwrap();
+
+    // Ub 1: write page 0's cell 0 (it becomes resident in the single slot) + attend it. No eviction, no reload (page 0
+    // is first-time, not saved). Then put the 1.0 pattern into the slot's cell 0 (K + V), where the paged store writes
+    // the written cell's KV.
+    let written0: Vec<usize> = vec![0];
+    let attended0: Vec<usize> = vec![0];
+    let (victims0, reloads0, _) = rt.prepare(&written0, &attended0).unwrap();
+    assert!(victims0.is_empty(), "one written page + one slot: nothing evicted");
+    assert!(reloads0.is_empty(), "page 0 is first-time (not saved): no reload");
+    g.put(&row_1, rt.pool.pool_k_buf(0), 0).unwrap();
+    g.put(&row_1, rt.pool.pool_v_buf(0), 0).unwrap();
+    g.sync().unwrap();
+
+    // Ub 2: write page 1 (needs the slot -> evicts page 0, the LRU victim). Page 0 is dirty, so the write-back saves it
+    // to the host store. Then fill the slot with the stale 3.0 pattern (page 1's KV), so the slot's rows differ from
+    // page 0's + the reload in ub 3 is observable. Page 1 alone is attended, so nothing streams (this tests the load,
+    // not the ring).
+    let written1: Vec<usize> = (page_size..n_kv).collect();
+    let attended1: Vec<usize> = (page_size..n_kv).collect();
+    let (victims1, _, _) = rt.prepare(&written1, &attended1).unwrap();
+    assert_eq!(victims1.len(), 1);
+    assert_eq!(victims1[0].0, 0, "page 0 is the evicted victim");
+    rt.write_back(g, &victims1).unwrap();   // page 0's slot (cell 0 = 1.0) -> the host store
+    assert!(rt.stream.is_saved(0), "page 0 saved: the host store holds its KV");
+    g.put(&page_3, rt.pool.pool_k_buf(0), 0).unwrap();
+    g.put(&page_3, rt.pool.pool_v_buf(0), 0).unwrap();
+    g.sync().unwrap();
+
+    // Ub 3: write page 0's cell 1 again, re-promoting page 0. prepare evicts page 1 + re-assigns page 0 to the slot,
+    // capturing the reload (page 0 was saved). write_back puts page 1's stale KV into the host store (freeing its slot
+    // for reuse); then load_page restores page 0's KV (cell 0 = 1.0) from the host store into the slot, overwriting the
+    // stale rows. The paged store then writes the new cell 1 on top.
+    let written2: Vec<usize> = vec![1];
+    let attended2: Vec<usize> = vec![1];
+    let (victims2, reloads2, _) = rt.prepare(&written2, &attended2).unwrap();
+    assert_eq!(victims2.len(), 1);
+    assert_eq!(victims2[0].0, 1, "page 1 is evicted to make room for page 0");
+    assert_eq!(reloads2.len(), 1);
+    assert_eq!(reloads2[0].0, 0, "page 0 is the re-promoted saved page");
+    rt.write_back(g, &victims2).unwrap();   // page 1's stale KV -> the host store, before its slot is reused
+    rt.load_page(g, &reloads2).unwrap();   // page 0's KV (cell 0 = 1.0) host -> slot, restoring cell 0
+    g.put(&row_2, rt.pool.pool_k_buf(0), k_row).unwrap();
+    g.put(&row_2, rt.pool.pool_v_buf(0), v_row).unwrap();
+    g.sync().unwrap();
+
+    // The slot holds cell 0's original 1.0 (restored by the load) alongside the new cell 1's 2.0 ‒ what the paged
+    // attention reads. Without the load, cell 0 would still be the stale 3.0. Read the page back + compare the rows.
+    let mut got_k: Vec<u8> = vec![0u8; page_size * k_row];
+    g.dtoh(rt.pool.pool_k_buf(0), 0, &mut got_k).unwrap();
+    assert_eq!(&got_k[0..k_row], &row_1[..], "cell 0's K holds its original value (restored by the load)");
+    assert_eq!(&got_k[k_row..2 * k_row], &row_2[..], "cell 1's K holds the new value");
+    let mut got_v: Vec<u8> = vec![0u8; page_size * v_row];
+    g.dtoh(rt.pool.pool_v_buf(0), 0, &mut got_v).unwrap();
+    assert_eq!(&got_v[0..v_row], &row_1[..], "cell 0's V holds its original value (restored by the load)");
+    assert_eq!(&got_v[v_row..2 * v_row], &row_2[..], "cell 1's V holds the new value");
 
     rt.release(0);
 }

@@ -52,10 +52,11 @@ impl KvRuntime {
     /// pages resident (free slots first, evicting the LRU victim when none is free), find the attended pages that are
     /// not resident (they stream this ubatch), assign their packed ring indices, and queue the copy job when any page
     /// streams. Returns the `(page, slot)` pairs evicted to make room (their K/V write-back to the host store hangs off
-    /// the slot, before a written page overwrites it) and whether this ubatch streams. Mirrors
-    /// `llama_kv_stream::prepare`'s placement + job queue.
-    pub fn prepare(&mut self, written: &[usize], attended: &[usize]) -> anyhow::Result<(Vec<(usize, usize)>, bool)> {
-        let victims = self.stream.prepare(written);
+    /// the slot, before a written page overwrites it), the `(page, slot)` pairs newly placed that the host store
+    /// already holds (re-promoted pages whose prior K/V must be loaded back, via `load_page`), + whether this ubatch
+    /// streams. Mirrors `llama_kv_stream::prepare`'s placement + job queue.
+    pub fn prepare(&mut self, written: &[usize], attended: &[usize]) -> anyhow::Result<(Vec<(usize, usize)>, Vec<(usize, usize)>, bool)> {
+        let (victims, reloades) = self.stream.prepare(written);
         let stream_pages = self.bus.stream_pages(&self.stream, attended);
         let jobs = self.bus.assign_ring(&stream_pages)?;
         let streamed = !jobs.is_empty();
@@ -65,7 +66,7 @@ impl KvRuntime {
             let small = written.len() <= DECODE_MAX_TOKENS;
             self.copier.queue(jobs, small);
         }
-        Ok((victims, streamed))
+        Ok((victims, reloades, streamed))
     }
 
     /// Write back the evicted victims' K+V from the pool slots into the host store (the eviction write-back), so a
@@ -81,6 +82,14 @@ impl KvRuntime {
             if self.stream.is_saved(page) { saved.push((page, slot)); }
         }
         self.pool.write_back(gpu, &saved)
+    }
+
+    /// Load the re-promoted pages' KV from the host store back into their pool slots (the counterpart of `write_back`):
+    /// a page evicted after a write + re-assigned a pool slot gets its prior K/V restored, so the cells this ubatch
+    /// does not rewrite are not the previous occupant's stale rows. The `reloades` list (from `prepare`) already holds
+    /// only the saved pages, so this just drives the pool's copy. Call after `write_back` + before the paged attention.
+    pub fn load_page(&mut self, gpu: &dyn Backend, reloades: &[(usize, usize)]) -> anyhow::Result<()> {
+        self.pool.load_page(gpu, reloades)
     }
 
     /// Execute the queud copy job(s) on the backend's copy queue: for each layer whose ring slot is free (its previous

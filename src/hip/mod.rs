@@ -1093,7 +1093,11 @@ impl Backend for Gpu {
     fn ink_clip_paged(&self, x: u64, scale: u64, w: usize, rows: usize, nt: usize, thr: f32, eps: f32, mul: f32,
                       dst: u64, page_table: u64, pos0: usize, log_alpha: f32, log_floor: f32, which: u32, page_size: usize) -> anyhow::Result<()> {
         anyhow::ensure!(w <= 128, "ink_clip_paged: w={w} > 128");
-        anyhow::ensure!(crate::cuda::kv_mode() == 0 || dst == 0 || w % 32 == 0, "ink_clip_paged: quantized KV requires w % 32 == 0 (got {w})");
+        // The paged store supports the non-turbo KV modes (f16/q8/q4/q2); the shader has no turbo rotation yet. Check
+        // both K + V modes: `crate::cuda::kv_mode()` is the symmetric view (10 for a mixed K/V pair), so it would miss
+        // a turbo V (or a mixed pair) where the per-side modes catch it, as the Vulkan wrapper does.
+        anyhow::ensure!(self.kv_k_mode < 4 && self.kv_v_mode < 4, "ink_clip_paged: turbo KV (mode >= 4) is not supported yet");
+        anyhow::ensure!(!(self.kv_k_mode > 0 || self.kv_v_mode > 0) || dst == 0 || w % 32 == 0, "ink_clip_paged: quantized KV requires w % 32 == 0 (got {w})");
         let fl = if log_alpha == 0.0 && log_floor == 0.0 { 1.0 } else { log_floor };
         // The paged store supports the non-turbo KV modes (f16/q8/q4/q2); the shader has no turbo rotation yet.
         launch!(self, "ink_clip_paged", cfg((rows as u32, nt as u32), 128, 0),

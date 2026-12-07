@@ -34,7 +34,10 @@ void main() {
     for (uint kp = 0; kp <= q_pos; kp++) {
         uint page = kp / p.page_size, within = kp % p.page_size;
         int slot = p.page_table.v[page];
-        uint slot_page = slot >= 0 ? uint(slot) : uint(-1 - slot);
+        // An absent page is marked with the int minimum (i32::MIN on the host) + must not be attended. Guard it so a stray
+        // entry cannot overflow `-1 - slot` or compute a wild pointer: `slot < -2147483647` is exactly that marker,
+        // clamped to page 0, which is in bounds.
+        uint slot_page = slot >= 0 ? uint(slot) : (slot < -2147483647 ? 0u : uint(-1 - slot));
         uint phys = slot_page * p.page_size + within;
         U16 kbuf = slot >= 0 ? p.pool_k : p.ring_k;
         U16 vbuf = slot >= 0 ? p.pool_v : p.ring_v;
