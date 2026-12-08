@@ -1373,10 +1373,12 @@ impl<'a> GpuModel<'a> {
             None => (gpu.kv_words(kv0 * kv) + gpu.kv_words_v(kv0 * kv)) * 2 * c.layers[range.clone()].iter().filter(|&&k| k == LayerKind::Attn).count(),
         };
         crate::say!(
-            "GPU memory: {:.0} MB for weights and state (KV {:.0} MB for {kv0} tokens{}{}, prefill {:.0} MB){}",
+            "GPU memory: {:.0} MB for weights and state (KV {:.0} MB for {kv0} tokens{}{}{}, prefill {:.0} MB){}",
             mb(free0.saturating_sub(free1)), mb(kv_bytes),
             if ns > 1 { format!(" in each of {ns} slots") } else { String::new() },
-            if grow { format!(", growing to {ctx} on demand") } else { String::new() }, mb(pf.as_ref().map_or(0, |p| p.bytes())),
+            if grow { format!(", growing to {ctx} on demand") } else { String::new() },
+            if kvrt.is_some() { ", paged pool".to_string() } else { String::new() },
+            mb(pf.as_ref().map_or(0, |p| p.bytes())),
             cache.as_ref().map_or(String::new(), |x| format!(", {} of {} experts on the GPU in {:.0} MB", x.resident_count(), x.total_experts(), mb(x.slot_bytes_total()))),
         );
         if let Some(rt) = kvrt.as_ref() {
@@ -2052,7 +2054,13 @@ impl<'a> GpuModel<'a> {
         let (rows, ctx) = (self.kv_rows(), self.ctx);
         self.layers.iter().map(|l| (l, rows)).chain(self.mtp.as_ref().map(|h| (&h.layer, rows)))
             .flat_map(|(l, n)| match &l.mixer {
-                Mixer::Attn { kc, vc, qsa, .. } => [(&kc[self.cur], n), (&vc[self.cur], n)].into_iter().chain(qsa.as_ref().map(|a| (&a.pool[self.cur], ctx))).collect(),
+                Mixer::Attn { kc, vc, qsa, .. } => {
+                    // A paged layer's KV lives in the pool: its contiguous caches are empty (kvrt gates the park).
+                    let mut out: Vec<(&Buf, usize)> = vec![];
+                    if kc.len() > self.cur && vc.len() > self.cur { out.push((&kc[self.cur], n)); out.push((&vc[self.cur], n)); }
+                    if let Some(a) = qsa { out.push((&a.pool[self.cur], ctx)); }
+                    out
+                }
                 _ => vec![],
             })
             .chain(self.dflash.iter().flat_map(|df| df.layers.iter().flat_map(|dl| [(&dl.kc[self.cur], ctx), (&dl.vc[self.cur], ctx)])))
@@ -2063,6 +2071,9 @@ impl<'a> GpuModel<'a> {
     fn snapshot_saved(&self, cap: usize) -> anyhow::Result<Option<Parked>> {
         let n = self.saved_ids.len();
         if n == 0 { return Ok(None) }
+        // The paged KV lives in the pool and the host store, not in the per-layer contiguous caches a parked state
+        // snapshots and restores: under --kv-stream there is nothing coherent to park (multi-turn then re-prefills).
+        if self.kvrt.is_some() { return Ok(None) }
         let mut size = 0;
         let mut p = Some(self);
         while let Some(q) = p {
@@ -3817,7 +3828,9 @@ impl<'a> GpuModel<'a> {
                 Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, .. } => {
                     let qs = if c.q_gate { 2 * hd } else { hd };
                     // The paged pool's bases + the page table when this layer's KV lives in it (table 0: contiguous).
-                    let (pool_k, pool_v, ring_k, ring_v, table, page_size) = match (self.kvrt.as_ref(), self.kv_pl[il]) {
+                    // The MTP head layer (il >= n_layer) is outside kv_pl: its KV stays contiguous.
+                    let kv_pl = self.kv_pl.get(il).copied().flatten();
+                    let (pool_k, pool_v, ring_k, ring_v, table, page_size) = match (self.kvrt.as_ref(), kv_pl) {
                         (Some(rt), Some(pl)) => {
                             let lay = &rt.pool.layout;
                             (lay.pool_k_base[pl], lay.pool_v_base[pl], lay.ring_k_base[pl], lay.ring_v_base[pl],
@@ -3825,7 +3838,7 @@ impl<'a> GpuModel<'a> {
                         }
                         _ => (0u64, 0u64, 0u64, 0u64, 0u64, 0usize),
                     };
-                    let pl = self.kv_pl[il].unwrap_or(0);
+                    let pl = kv_pl.unwrap_or(0);
                     let paged = table != 0;
                     if mixer_gemm {
                         g.gemm_dense(q, nt, p("h"), ne, p("qg"), nh * qs, 0)?;

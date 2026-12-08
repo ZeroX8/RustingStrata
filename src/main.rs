@@ -220,9 +220,9 @@ struct Engine {
     /// V cache type; overrides the V half of `--kv`. Supported: f16, q8, q4, q2, turbo4, turbo3, turbo2.
     #[arg(long, value_parser = ["f16", "q8", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
     v: Option<String>,
-    /// Page and stream the KV cache between host RAM and VRAM (HIP paged path): a fixed VRAM-resident pool pages in
-    /// from pinned host RAM over the copy engine, so a context far larger than VRAM runs without OOM. Off by default;
-    /// the two `--kv-resident-mib` budgets size the resident pool (0 = auto-size from free VRAM).
+    /// Page and stream the KV cache between host RAM and VRAM: a fixed VRAM-resident pool pages in from pinned
+    /// host RAM over the copy engine, so a context far larger than VRAM runs without OOM. Off by default; a nonzero
+    /// `--kv-resident-mib` also turns it on. The two budgets size the resident pool (0 = auto-size from free VRAM).
     #[arg(long)]
     kv_stream: bool,
     /// VRAM MiB the paged KV pool keeps resident for prefill (used with `--kv-stream`; 0 = auto-size).
@@ -759,7 +759,7 @@ impl Engine {
         }
         if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
         set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;  // read by Gpu::new and Vk::new
-        set_kv_stream_env(self.kv_stream, self.kv_resident_mib, self.kv_resident_mib_decode);  // read by the HIP paged path (Phase 2)
+        set_kv_stream_env(self.kv_stream || self.kv_resident_mib > 0 || self.kv_resident_mib_decode > 0, self.kv_resident_mib, self.kv_resident_mib_decode);  // a budget also turns the paged path on; read by the paged KV path
         let open = || backend::open_all(self.backend.as_deref(), &self.device);
         let bk = match self.gpu.then(open).transpose() {
             Err(e) if self.cpu_fallback => { say!("no GPU backend ({e:#}), running on the CPU"); None }
